@@ -31,10 +31,8 @@ static CANVAS_CLIPBOARD_SEQ: AtomicUsize = AtomicUsize::new(1000);
 
 /// Порог авто-паузы потокового импорта по умолчанию: 8 ГБ суммарного объёма картинок.
 pub const DEFAULT_IMPORT_PAUSE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-/// Размер адаптивной микро-пачки для мгновенного старта параллельного декодирования без ступенек по 128.
-const STREAM_DECODE_BATCH_SIZE: usize = 16;
-/// Ограниченная глубина очереди между потоком-сканером и пулом декодеров (защита RAM).
-const STREAM_CHANNEL_CAPACITY: usize = 64;
+/// Размер адаптивной пачки для параллельного декодирования на всех ядрах CPU без простоев потоков.
+const STREAM_DECODE_BATCH_SIZE: usize = 24;
 
 /// Сводка по объёму при срабатывании авто-паузы (> порога в ГБ).
 #[derive(Debug, Clone)]
@@ -329,7 +327,10 @@ pub fn import_paths_to_canvas_with_options_blocking(
     }
 
     let threshold = pause_threshold_bytes.max(1);
-    let (tx, rx) = mpsc::sync_channel::<StreamWorkUnit>(STREAM_CHANNEL_CAPACITY);
+    // Неблокирующий канал лёгких дескрипторов (пути файлов и имена записей архивов):
+    // сканер никогда не засыпает в ожидании декодера (нет залипания знаменателя на промежуточных числах вроде `829+`),
+    // а чтение тяжёлых байтов изображений выполняется строго внутри рабочих пачек пула `rayon`.
+    let (tx, rx) = mpsc::channel::<StreamWorkUnit>();
 
     let skipped_by_limit = AtomicUsize::new(0);
     let final_cap_limit = Mutex::new(None::<usize>);
@@ -346,7 +347,9 @@ pub fn import_paths_to_canvas_with_options_blocking(
         let scan_fail_ref = &scanner_failed;
         let cancel_pause_ref = &was_cancelled_on_pause;
 
-        // Поток А: сверхбыстрый сканер оглавлений с живым знаменателем и поэкземплярной отсечкой > 8 ГБ
+        // Поток А: сверхбыстрый неблокирующий сканер папок (`DirEntry::metadata` без лишних системных вызовов)
+        // и оглавлений архивов — мгновенно доводит знаменатель и объём в МБ/ГБ до реального итога,
+        // одновременно с первой миллисекунды отдавая найденные пути пулу декодеров.
         scope.spawn(move || {
             let mut next_seq = 0usize;
             let mut admitted_count = 0usize;
@@ -354,157 +357,186 @@ pub fn import_paths_to_canvas_with_options_blocking(
             let mut total_bytes_seen = 0u64;
             let mut pause_triggered = false;
             let mut deferred: Vec<DeferredImageItem> = Vec::new();
+            let mut receiver_alive = true;
 
-            let mut walk_queue: Vec<PathBuf> = Vec::new();
-            for p in paths {
-                if tracker.map_or(false, |t| t.is_cancelled()) {
-                    break;
-                }
-                collect_importable_paths(&p, &mut walk_queue);
-            }
-
-            for target in walk_queue {
-                if tracker.map_or(false, |t| t.is_cancelled()) {
+            for root_path in paths {
+                if !receiver_alive || tracker.map_or(false, |t| t.is_cancelled()) {
                     break;
                 }
 
-                if is_supported_archive_path(&target) {
-                    match list_archive_images_with_sizes(&target) {
-                        Ok(metas) => {
-                            let mut admit_for_archive: Vec<(usize, String)> = Vec::new();
-                            for meta in metas {
-                                if tracker.map_or(false, |t| t.is_cancelled()) {
-                                    break;
-                                }
-                                let seq = next_seq;
-                                next_seq += 1;
-                                let sz = meta.size_bytes;
-                                total_bytes_seen = total_bytes_seen.saturating_add(sz);
-                                if let Some(t) = tracker {
-                                    t.add_discovered(1, sz);
-                                }
+                walk_importable_targets_streaming(&root_path, tracker, &mut |target| {
+                    if !receiver_alive || tracker.map_or(false, |t| t.is_cancelled()) {
+                        return false;
+                    }
 
-                                // Никогда не выбрасываем архив целиком: если превысили порог,
-                                // уже поместившиеся записи архива идут в работу, а хвост ждёт решения в `deferred`.
-                                let can_admit = !pause_triggered
-                                    && (admitted_count == 0
-                                        || admitted_bytes.saturating_add(sz) <= threshold);
-                                if can_admit {
-                                    admitted_count += 1;
-                                    admitted_bytes = admitted_bytes.saturating_add(sz);
-                                    admit_for_archive.push((seq, meta.entry));
-                                } else {
-                                    pause_triggered = true;
-                                    deferred.push(DeferredImageItem::ArchiveEntry {
-                                        seq,
-                                        archive: target.clone(),
-                                        entry: meta.entry,
-                                        size_bytes: sz,
-                                    });
-                                }
+                    match target {
+                        DiscoveredImportTarget::ImageFile { path, size_bytes } => {
+                            let seq = next_seq;
+                            next_seq += 1;
+                            total_bytes_seen = total_bytes_seen.saturating_add(size_bytes);
+                            if let Some(t) = tracker {
+                                t.add_discovered(1, size_bytes);
                             }
-                            if !admit_for_archive.is_empty()
-                                && !tracker.map_or(false, |t| t.is_cancelled())
-                            {
-                                let _ = tx_scan.send(StreamWorkUnit::ArchiveEntries {
-                                    archive: target,
-                                    entries: admit_for_archive,
+
+                            let can_admit = !pause_triggered
+                                && (admitted_count == 0
+                                    || admitted_bytes.saturating_add(size_bytes) <= threshold);
+                            if can_admit {
+                                admitted_count += 1;
+                                admitted_bytes = admitted_bytes.saturating_add(size_bytes);
+                                if tx_scan
+                                    .send(StreamWorkUnit::DiskFile { seq, path })
+                                    .is_err()
+                                {
+                                    receiver_alive = false;
+                                    return false;
+                                }
+                            } else {
+                                pause_triggered = true;
+                                deferred.push(DeferredImageItem::DiskFile {
+                                    seq,
+                                    path,
+                                    size_bytes,
                                 });
                             }
                         }
-                        Err(_) => {
-                            scan_fail_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                } else if detect_project_kind(&target) == Some(ProjectFileKind::PureRefPur) {
-                    match std::fs::read(&target) {
-                        Ok(raw_pur) => {
-                            let carved = carve_embedded_images_from_pur(&raw_pur);
-                            if carved.is_empty() {
-                                scan_fail_ref.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                let stem = target
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("pur")
-                                    .to_string();
-                                for (blob_idx, (ext, img_bytes)) in carved.into_iter().enumerate() {
-                                    if tracker.map_or(false, |t| t.is_cancelled()) {
-                                        break;
-                                    }
-                                    let seq = next_seq;
-                                    next_seq += 1;
-                                    let sz = img_bytes.len() as u64;
-                                    total_bytes_seen = total_bytes_seen.saturating_add(sz);
-                                    if let Some(t) = tracker {
-                                        t.add_discovered(1, sz);
+
+                        DiscoveredImportTarget::ArchiveFile { path: archive_target } => {
+                            match list_archive_images_with_sizes(&archive_target) {
+                                Ok(metas) => {
+                                    let mut admit_for_archive: Vec<(usize, String)> =
+                                        Vec::with_capacity(metas.len());
+                                    let mut batch_files_delta = 0usize;
+                                    let mut batch_bytes_delta = 0u64;
+
+                                    for meta in metas {
+                                        if tracker.map_or(false, |t| t.is_cancelled()) {
+                                            break;
+                                        }
+                                        let seq = next_seq;
+                                        next_seq += 1;
+                                        let sz = meta.size_bytes;
+                                        total_bytes_seen = total_bytes_seen.saturating_add(sz);
+                                        batch_files_delta += 1;
+                                        batch_bytes_delta = batch_bytes_delta.saturating_add(sz);
+
+                                        // Никогда не выбрасываем архив целиком: если превысили порог,
+                                        // уже поместившиеся записи архива идут в работу, а хвост ждёт решения в `deferred`.
+                                        let can_admit = !pause_triggered
+                                            && (admitted_count == 0
+                                                || admitted_bytes.saturating_add(sz) <= threshold);
+                                        if can_admit {
+                                            admitted_count += 1;
+                                            admitted_bytes = admitted_bytes.saturating_add(sz);
+                                            admit_for_archive.push((seq, meta.entry));
+                                        } else {
+                                            pause_triggered = true;
+                                            deferred.push(DeferredImageItem::ArchiveEntry {
+                                                seq,
+                                                archive: archive_target.clone(),
+                                                entry: meta.entry,
+                                                size_bytes: sz,
+                                            });
+                                        }
                                     }
 
-                                    let can_admit = !pause_triggered
-                                        && (admitted_count == 0
-                                            || admitted_bytes.saturating_add(sz) <= threshold);
-                                    if can_admit {
-                                        admitted_count += 1;
-                                        admitted_bytes = admitted_bytes.saturating_add(sz);
+                                    if batch_files_delta > 0 {
+                                        if let Some(t) = tracker {
+                                            t.add_discovered(batch_files_delta, batch_bytes_delta);
+                                        }
+                                    }
+
+                                    if !admit_for_archive.is_empty()
+                                        && !tracker.map_or(false, |t| t.is_cancelled())
+                                    {
                                         if tx_scan
-                                            .send(StreamWorkUnit::PurBlob {
-                                                seq,
-                                                stem: stem.clone(),
-                                                blob_idx,
-                                                ext,
-                                                bytes: img_bytes,
+                                            .send(StreamWorkUnit::ArchiveEntries {
+                                                archive: archive_target,
+                                                entries: admit_for_archive,
                                             })
                                             .is_err()
                                         {
-                                            break;
+                                            receiver_alive = false;
+                                            return false;
                                         }
-                                    } else {
-                                        pause_triggered = true;
-                                        deferred.push(DeferredImageItem::PurBlob {
-                                            seq,
-                                            stem: stem.clone(),
-                                            blob_idx,
-                                            ext,
-                                            bytes: img_bytes,
-                                        });
                                     }
+                                }
+                                Err(_) => {
+                                    scan_fail_ref.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
-                        Err(_) => {
-                            scan_fail_ref.fetch_add(1, Ordering::Relaxed);
+
+                        DiscoveredImportTarget::PurFile { path: pur_target } => {
+                            match std::fs::read(&pur_target) {
+                                Ok(raw_pur) => {
+                                    let carved = carve_embedded_images_from_pur(&raw_pur);
+                                    drop(raw_pur);
+                                    if carved.is_empty() {
+                                        scan_fail_ref.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        let stem = pur_target
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("pur")
+                                            .to_string();
+                                        for (blob_idx, (ext, img_bytes)) in
+                                            carved.into_iter().enumerate()
+                                        {
+                                            if tracker.map_or(false, |t| t.is_cancelled()) {
+                                                break;
+                                            }
+                                            let seq = next_seq;
+                                            next_seq += 1;
+                                            let sz = img_bytes.len() as u64;
+                                            total_bytes_seen = total_bytes_seen.saturating_add(sz);
+                                            if let Some(t) = tracker {
+                                                t.add_discovered(1, sz);
+                                            }
+
+                                            let can_admit = !pause_triggered
+                                                && (admitted_count == 0
+                                                    || admitted_bytes.saturating_add(sz)
+                                                        <= threshold);
+                                            if can_admit {
+                                                admitted_count += 1;
+                                                admitted_bytes =
+                                                    admitted_bytes.saturating_add(sz);
+                                                if tx_scan
+                                                    .send(StreamWorkUnit::PurBlob {
+                                                        seq,
+                                                        stem: stem.clone(),
+                                                        blob_idx,
+                                                        ext,
+                                                        bytes: img_bytes,
+                                                    })
+                                                    .is_err()
+                                                {
+                                                    receiver_alive = false;
+                                                    return false;
+                                                }
+                                            } else {
+                                                pause_triggered = true;
+                                                deferred.push(DeferredImageItem::PurBlob {
+                                                    seq,
+                                                    stem: stem.clone(),
+                                                    blob_idx,
+                                                    ext,
+                                                    bytes: img_bytes,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    scan_fail_ref.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
                         }
-                    }
-                } else if is_supported_image_path(&target) {
-                    let sz = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-                    let seq = next_seq;
-                    next_seq += 1;
-                    total_bytes_seen = total_bytes_seen.saturating_add(sz);
-                    if let Some(t) = tracker {
-                        t.add_discovered(1, sz);
                     }
 
-                    let can_admit = !pause_triggered
-                        && (admitted_count == 0
-                            || admitted_bytes.saturating_add(sz) <= threshold);
-                    if can_admit {
-                        admitted_count += 1;
-                        admitted_bytes = admitted_bytes.saturating_add(sz);
-                        if tx_scan
-                            .send(StreamWorkUnit::DiskFile { seq, path: target })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    } else {
-                        pause_triggered = true;
-                        deferred.push(DeferredImageItem::DiskFile {
-                            seq,
-                            path: target,
-                            size_bytes: sz,
-                        });
-                    }
-                }
+                    true
+                });
             }
 
             if let Some(t) = tracker {
@@ -688,7 +720,7 @@ pub fn import_paths_to_canvas_with_options_blocking(
 /// в один эффективный потоковый проход `ArchiveEntries`.
 fn flush_deferred_items(
     items: Vec<DeferredImageItem>,
-    tx: &mpsc::SyncSender<StreamWorkUnit>,
+    tx: &mpsc::Sender<StreamWorkUnit>,
     tracker: Option<&ImportProgressTracker>,
 ) {
     let mut active_archive: Option<(PathBuf, Vec<(usize, String)>)> = None;
@@ -1078,6 +1110,119 @@ pub fn decode_lod_upgrade_blocking(req: LodUpgradeRequest) -> anyhow::Result<Han
     }
 }
 
+/// Найденный при потоковом обходе объект импорта (с уже известным размером файла из `DirEntry::metadata` без повторного открытия).
+enum DiscoveredImportTarget {
+    ImageFile { path: PathBuf, size_bytes: u64 },
+    ArchiveFile { path: PathBuf },
+    PurFile { path: PathBuf },
+}
+
+fn classify_importable_file(path: PathBuf, known_size: Option<u64>) -> Option<DiscoveredImportTarget> {
+    if is_supported_archive_path(&path) {
+        Some(DiscoveredImportTarget::ArchiveFile { path })
+    } else if detect_project_kind(&path) == Some(ProjectFileKind::PureRefPur) {
+        Some(DiscoveredImportTarget::PurFile { path })
+    } else if is_supported_image_path(&path) {
+        let size_bytes = known_size
+            .unwrap_or_else(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+        Some(DiscoveredImportTarget::ImageFile { path, size_bytes })
+    } else {
+        None
+    }
+}
+
+/// Потоково обходит файлы, папки и подпапки в естественном порядке Проводника Windows:
+/// на Windows берёт размер каждого файла прямо из кэша `DirEntry::metadata()` (`FindNextFileW`) без лишних `CreateFileW`
+/// и сразу отдаёт каждую папку в `on_target`, чтобы декодер стартовал на 1-й миллисекунде, а знаменатель мгновенно добегал до конца.
+fn walk_importable_targets_streaming<F>(
+    path: &Path,
+    tracker: Option<&ImportProgressTracker>,
+    on_target: &mut F,
+) -> bool
+where
+    F: FnMut(DiscoveredImportTarget) -> bool,
+{
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        return false;
+    }
+
+    if path.is_file() {
+        if let Some(item) = classify_importable_file(path.to_path_buf(), None) {
+            return on_target(item);
+        }
+        return true;
+    }
+
+    if !path.is_dir() {
+        return true;
+    }
+
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return true;
+    };
+
+    let mut files: Vec<(PathBuf, Option<u64>)> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let child = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            if child.is_file()
+                && (is_supported_image_path(&child)
+                    || is_supported_archive_path(&child)
+                    || detect_project_kind(&child) == Some(ProjectFileKind::PureRefPur))
+            {
+                let sz = std::fs::metadata(&child).ok().map(|m| m.len());
+                files.push((child, sz));
+            }
+            continue;
+        }
+        if ft.is_dir() {
+            let dir_name = child.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !is_ignored_directory_name(dir_name) {
+                subdirs.push(child);
+            }
+        } else if ft.is_file()
+            && (is_supported_image_path(&child)
+                || is_supported_archive_path(&child)
+                || detect_project_kind(&child) == Some(ProjectFileKind::PureRefPur))
+        {
+            let sz = entry.metadata().ok().map(|m| m.len());
+            files.push((child, sz));
+        }
+    }
+
+    files.sort_by(|(a, _), (b, _)| {
+        let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        natural_filename_cmp(na, nb)
+    });
+    subdirs.sort_by(|a, b| {
+        let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        natural_filename_cmp(na, nb)
+    });
+
+    for (file_path, known_sz) in files {
+        if let Some(target) = classify_importable_file(file_path, known_sz) {
+            if !on_target(target) {
+                return false;
+            }
+        }
+    }
+
+    for sub in subdirs {
+        if !walk_importable_targets_streaming(&sub, tracker, on_target) {
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Рекурсивно разворачивает папки и все вложенные подпапки в естественном порядке Проводника Windows,
 /// пропуская служебные каталоги и симлинки на директории.
 pub fn collect_importable_paths(path: &Path, out: &mut Vec<PathBuf>) {
@@ -1298,6 +1443,52 @@ mod tests {
 
         assert!(ui_handle.join().unwrap());
         assert!(outcome.assets.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_unbounded_scanner_discovers_hundreds_of_items_beyond_old_64_cap() {
+        let base = std::env::temp_dir().join("refloupe_importer_no_829_stall_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("batch_dir")).unwrap();
+
+        let png = make_test_png(140);
+        // Создаём ZIP на 80 записей + 120 отдельных файлов в подпапке (итого 200 > старого лимита канала 64)
+        let zip_path = base.join("00_bundle.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for idx in 0..80 {
+                writer
+                    .start_file(format!("img_{:03}.png", idx + 1), opts)
+                    .unwrap();
+                writer.write_all(&png).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        for idx in 0..120 {
+            std::fs::write(
+                base.join("batch_dir").join(format!("disk_{:03}.png", idx + 1)),
+                &png,
+            )
+            .unwrap();
+        }
+
+        let tracker = ImportProgressTracker::new("Тест крупной очереди");
+        let outcome = import_paths_to_canvas_with_progress_blocking(
+            vec![base.clone()],
+            DedupMode::Off,
+            DedupRegistry::new(),
+            Some(&tracker),
+        );
+
+        assert_eq!(outcome.assets.len(), 200);
+        let snap = tracker.detailed_snapshot();
+        assert_eq!(snap.total, 200);
+        assert_eq!(snap.processed, 200);
+        assert!(!snap.scanning_active);
 
         let _ = std::fs::remove_dir_all(&base);
     }

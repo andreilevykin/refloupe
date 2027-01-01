@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::collections::HashSet;
 use std::f32::consts::PI;
 use std::sync::OnceLock;
@@ -68,11 +70,6 @@ impl DedupRegistry {
             seen_visual: Vec::new(),
             visual_threshold: DEFAULT_VISUAL_HAMMING_THRESHOLD,
         }
-    }
-
-    pub fn clear(&mut self) {
-        self.seen_exact.clear();
-        self.seen_visual.clear();
     }
 
     /// Проверяет сырые байты файла по `BLAKE3` ДО тяжёлого декодирования изображения.

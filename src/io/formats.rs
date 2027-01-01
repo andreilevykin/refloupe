@@ -41,7 +41,6 @@ pub struct LodPyramid {
 pub struct JpegStreamInfo {
     pub width: u32,
     pub height: u32,
-    pub components: u8,
     pub is_progressive_or_dri: bool,
     pub has_sos: bool,
     pub has_eoi: bool,
@@ -128,7 +127,6 @@ pub fn inspect_jpeg_stream(bytes: &[u8]) -> Option<JpegStreamInfo> {
     Some(JpegStreamInfo {
         width,
         height,
-        components,
         is_progressive_or_dri: is_progressive || has_dri || components == 4,
         has_sos,
         has_eoi,

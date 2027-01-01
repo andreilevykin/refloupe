@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
@@ -9,13 +11,23 @@ use glam::Vec2;
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 use rayon::prelude::*;
+use rusqlite::types::ValueRef;
+use rusqlite::Connection;
 
+use crate::canvas::annotations::{
+    estimate_text_box_size, AnnotationColor, AnnotationItem, AnnotationKind, StrokeThickness,
+    DEFAULT_TEXT_FONT_SIZE,
+};
+use crate::canvas::camera::CanvasCamera;
 use crate::canvas::importer::ImportProgressTracker;
 use crate::canvas::item::CanvasItem;
 use crate::canvas::layout::{
     compute_drop_grid_positions, initial_canvas_display_size, DEFAULT_LAYOUT_GAP,
 };
-use crate::io::dedup::{compute_blake3, compute_dct_phash, DedupFingerprint, DedupMode, DedupRegistry};
+use crate::canvas::transform::sanitize_crop_uv;
+use crate::io::dedup::{
+    compute_blake3, compute_dct_phash, DedupFingerprint, DedupMode, DedupRegistry,
+};
 use crate::io::formats::{
     build_lod_pyramid, decode_for_canvas_lod, decode_static_image, inspect_jpeg_stream, LodPyramid,
     RgbaBitmap,
@@ -25,6 +37,10 @@ use crate::io::source::{register_embedded_asset, MediaSource};
 
 /// Сигнатура бинарного контейнера Legacy `.pur`, экспортируемого и читаемого `RefLoupe` с сохранением координат, масштаба, поворота и обрезки.
 const REFLOUPE_PUR_V1_MAGIC: &[u8; 8] = b"PUREREF1";
+/// Стандартный 16-байтовый заголовок базы данных SQLite 3 (используется контейнером PureRef 2.x).
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+static PUR2_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Извлечённый бинарный ресурс из потока `.pur` с его точным диапазоном байтов в исходном файле.
 #[derive(Debug, Clone)]
@@ -36,9 +52,11 @@ pub struct CarvedPurBlob {
 
 /// Многопоточно читает сцену `.pur` на всех ядрах CPU (`rayon`) с отчётом о прогрессе и поддержкой отмены:
 /// 1. Структурированные сцены `PUREREF1` восстанавливают точные позиции, масштабы, повороты и обрезку.
-/// 2. Классические сцены PureRef `1.x` (`Qt QDataStream`) и контейнеры PureRef `2.x` (включая `zlib`/`zstd`-блоки)
-///    извлекают оригиналы по префиксам длины `QByteArray`/чанков без обрезки прогрессивных JPEG,
-///    мгновенно ищут матрицы координат `QTransform` вне диапазонов картинок и параллельно строят `LodPyramid`.
+/// 2. Сцены PureRef `2.x` (SQLite 3 со смещённым заголовком) восстанавливают базу байт-в-байт без разрывов на страницах 4 КБ,
+///    игнорируют заголовочный коллаж `256×256` (`metadata.thumbnail`) и удалённые страницы `freelist`,
+///    а также переносят точные мировые координаты, масштаб, обрезку, повороты, отражения, оригинальные имена файлов и заметки.
+/// 3. Классические сцены PureRef `1.x` (`Qt QDataStream` / `qCompress` / `zstd`) распаковывают сжатые блоки,
+///    отсекают заголовочный квадратный коллаж-превью и параллельно строят `LodPyramid`.
 pub fn load_pur_scene_with_progress_blocking(
     path: &Path,
     tracker: Option<&ImportProgressTracker>,
@@ -61,6 +79,17 @@ pub fn load_pur_scene_with_progress_blocking(
         t.set_phase(format!("Индексация «{}»...", fname), 0);
     }
 
+    // PureRef 2.x: встроенный контейнер SQLite 3 с вынесенным в хвост файла началом первой страницы
+    if let Some(sqlite_bytes) = reconstruct_pureref2_sqlite_bytes(&raw) {
+        drop(raw);
+        if let Ok(scene) = load_pur2_sqlite_scene(fname, &sqlite_bytes, tracker) {
+            return Ok(scene);
+        }
+        if tracker.map_or(false, |t| t.is_cancelled()) {
+            anyhow::bail!("Загрузка сцены .pur отменена пользователем");
+        }
+    }
+
     let is_probable_pur2 = detect_pureref_v2_header(&raw);
     let extracted = extract_pur_scene_payload(&raw, is_probable_pur2);
     let carved_blobs = extracted.blobs;
@@ -78,7 +107,6 @@ pub fn load_pur_scene_with_progress_blocking(
 
     let hint_positions = extracted.position_hints;
 
-    // Параллельное декодирование всех референсов на всех ядрах CPU с аппаратным downscale для LOD
     let decoded_parallel: Vec<Option<(String, String, Vec<u8>, (u32, u32), Arc<LodPyramid>)>> =
         carved_blobs
             .into_par_iter()
@@ -163,6 +191,8 @@ pub fn load_pur_scene_with_progress_blocking(
         items.push(item);
     }
 
+    let (camera_offset, camera_zoom) = compute_initial_camera_for_scene(&items, &[]);
+
     let ver_note = if is_probable_pur2 {
         "PureRef 2.x"
     } else {
@@ -180,8 +210,1042 @@ pub fn load_pur_scene_with_progress_blocking(
         storage_mode: ProjectStorageMode::EmbedAll,
         items,
         annotations: Vec::new(),
-        camera_offset: Vec2::new(64.0, 64.0),
-        camera_zoom: 1.0,
+        camera_offset,
+        camera_zoom,
+        dedup_mode: DedupMode::ExactOnly,
+        dedup_registry,
+        magnetic_snap_enabled: true,
+        status_summary,
+    })
+}
+
+fn compute_initial_camera_for_scene(
+    items: &[CanvasItem],
+    annotations: &[AnnotationItem],
+) -> (Vec2, f32) {
+    let mut min_pt = Vec2::splat(f32::INFINITY);
+    let mut max_pt = Vec2::splat(f32::NEG_INFINITY);
+    let mut any = false;
+
+    for item in items {
+        let (imin, imax) = item.aabb();
+        min_pt = min_pt.min(imin);
+        max_pt = max_pt.max(imax);
+        any = true;
+    }
+    for ann in annotations {
+        let (amin, amax) = ann.resolved_aabb(items, annotations);
+        min_pt = min_pt.min(amin);
+        max_pt = max_pt.max(amax);
+        any = true;
+    }
+
+    if !any {
+        return (Vec2::new(64.0, 64.0), 1.0);
+    }
+
+    let mut cam = CanvasCamera::new();
+    cam.sync_viewport_size(Vec2::new(1280.0, 760.0));
+    cam.fit_world_bounds(min_pt, max_pt, 48.0);
+    (cam.offset, cam.zoom)
+}
+
+// ---------------------------------------------------------------------------
+// Нативный движок PureRef 2.x (SQLite 3 со смещённым заголовком + QTransform)
+// ---------------------------------------------------------------------------
+
+struct TempSqliteGuard {
+    path: PathBuf,
+}
+
+impl TempSqliteGuard {
+    fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let seq = PUR2_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "refloupe_pur2_{}_{}.sqlite",
+            std::process::id(),
+            seq
+        ));
+        std::fs::write(&path, bytes)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempSqliteGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// В PureRef `2.x` основная часть файла — это база SQLite 3 (страницы по 4096 байт), у которой первые `L` байт
+/// заменены на заголовок PureRef (`"2.0"` / `"2.1"` в UTF-16BE + смещение `u64_be` + `256×256` JPEG-коллаж для Проводника),
+/// а вытесненные `L` байт начала SQLite-файла (`"SQLite format 3\0"...`) перенесены в самый конец `.pur`.
+/// Прямой побайтовый скан такого файла резал JPEG прямо по 4-байтовым указателям overflow-страниц SQLite каждые 4096 байт
+/// и подхватывал удалённые страницы `freelist` и `256×256` коллаж. Сборка исходного образа SQLite решает все три проблемы разом.
+pub fn reconstruct_pureref2_sqlite_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 100 {
+        return None;
+    }
+    if raw.starts_with(SQLITE_HEADER_MAGIC) {
+        return Some(raw.to_vec());
+    }
+
+    let mut sql_off: Option<usize> = None;
+
+    // 1. Мгновенная O(1) проверка поля смещения u64_be в заголовке PureRef 2.x
+    let ver_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if (2..=32).contains(&ver_len) && ver_len % 2 == 0 && 4 + ver_len + 12 <= raw.len() {
+        for off_pos in [4 + ver_len + 4, 4 + ver_len] {
+            if off_pos + 8 <= raw.len() {
+                let cand = u64::from_be_bytes([
+                    raw[off_pos],
+                    raw[off_pos + 1],
+                    raw[off_pos + 2],
+                    raw[off_pos + 3],
+                    raw[off_pos + 4],
+                    raw[off_pos + 5],
+                    raw[off_pos + 6],
+                    raw[off_pos + 7],
+                ]) as usize;
+                if cand + 100 <= raw.len()
+                    && &raw[cand..cand + SQLITE_HEADER_MAGIC.len()] == SQLITE_HEADER_MAGIC
+                {
+                    sql_off = Some(cand);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Резервный поиск сигнатуры `SQLite format 3\0` с конца буфера (хвост обычно <= 64 КБ)
+    if sql_off.is_none() {
+        let fast_tail_start = raw.len().saturating_sub(256 * 1024);
+        if let Some(rel) = raw[fast_tail_start..]
+            .windows(SQLITE_HEADER_MAGIC.len())
+            .rposition(|w| w == SQLITE_HEADER_MAGIC)
+        {
+            sql_off = Some(fast_tail_start + rel);
+        } else if fast_tail_start > 0 {
+            if let Some(pos) = raw
+                .windows(SQLITE_HEADER_MAGIC.len())
+                .rposition(|w| w == SQLITE_HEADER_MAGIC)
+            {
+                sql_off = Some(pos);
+            }
+        }
+    }
+
+    let off = sql_off?;
+    if off + 100 > raw.len() || &raw[off..off + SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC {
+        return None;
+    }
+
+    let page_size_raw = u16::from_be_bytes([raw[off + 16], raw[off + 17]]);
+    let page_size = if page_size_raw == 1 {
+        65_536usize
+    } else {
+        page_size_raw as usize
+    };
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return None;
+    }
+
+    let page_count =
+        u32::from_be_bytes([raw[off + 28], raw[off + 29], raw[off + 30], raw[off + 31]]) as usize;
+    let expected_db_size = page_size.saturating_mul(page_count);
+    let tail_len = raw.len() - off;
+
+    if off == 0 {
+        Some(raw.to_vec())
+    } else if expected_db_size >= page_size && tail_len >= expected_db_size {
+        // Сверхмалая база (например, 1 страница 4096 байт <= длины заголовка PureRef) лежит целиком в хвосте
+        Some(raw[off..off + expected_db_size].to_vec())
+    } else if tail_len > 0 && tail_len <= off {
+        let mut db = Vec::with_capacity(off);
+        db.extend_from_slice(&raw[off..]);
+        db.extend_from_slice(&raw[tail_len..off]);
+        Some(db)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pur2Matrix {
+    m11: f64,
+    m12: f64,
+    m21: f64,
+    m22: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl Pur2Matrix {
+    fn identity() -> Self {
+        Self {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 0.0,
+            m22: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+        }
+    }
+
+    /// Композиция матриц в строковой нотации Qt (`[x, y, 1] * self * parent`).
+    fn then(&self, parent: &Self) -> Self {
+        Self {
+            m11: self.m11 * parent.m11 + self.m12 * parent.m21,
+            m12: self.m11 * parent.m12 + self.m12 * parent.m22,
+            m21: self.m21 * parent.m11 + self.m22 * parent.m21,
+            m22: self.m21 * parent.m12 + self.m22 * parent.m22,
+            dx: self.dx * parent.m11 + self.dy * parent.m21 + parent.dx,
+            dy: self.dx * parent.m12 + self.dy * parent.m22 + parent.dy,
+        }
+    }
+
+    fn map_point(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            x * self.m11 + y * self.m21 + self.dx,
+            x * self.m12 + y * self.m22 + self.dy,
+        )
+    }
+
+    fn invert(&self) -> Option<Self> {
+        let det = self.m11 * self.m22 - self.m12 * self.m21;
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let im11 = self.m22 * inv_det;
+        let im12 = -self.m12 * inv_det;
+        let im21 = -self.m21 * inv_det;
+        let im22 = self.m11 * inv_det;
+        let idx = -(self.dx * im11 + self.dy * im21);
+        let idy = -(self.dx * im12 + self.dy * im22);
+        Some(Self {
+            m11: im11,
+            m12: im12,
+            m21: im21,
+            m22: im22,
+            dx: idx,
+            dy: idy,
+        })
+    }
+}
+
+/// Qt SQLite-драйвер PureRef 2.x сохраняет часть бинарных `QVariant` (`QTransform`, `QPainterPath`)
+/// как `SQLITE_TEXT`, где каждый байт `0..=255` закодирован как кодовая точка Latin-1 в UTF-8 (`C2 80..C3 BF`).
+fn extract_qt_latin1_or_blob(val: ValueRef<'_>) -> Option<Vec<u8>> {
+    match val {
+        ValueRef::Blob(b) => Some(b.to_vec()),
+        ValueRef::Text(utf8_bytes) => {
+            let s = std::str::from_utf8(utf8_bytes).ok()?;
+            Some(s.chars().map(|ch| ch as u8).collect())
+        }
+        _ => None,
+    }
+}
+
+fn parse_qvariant_qtransform(bytes: &[u8]) -> Option<Pur2Matrix> {
+    let raw72 = if bytes.len() >= 77
+        && u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0x50
+        && bytes[4] == 0
+    {
+        &bytes[5..77]
+    } else if bytes.len() == 72 {
+        &bytes[0..72]
+    } else {
+        return None;
+    };
+
+    let rd = |idx: usize| -> f64 {
+        let o = idx * 8;
+        f64::from_be_bytes([
+            raw72[o],
+            raw72[o + 1],
+            raw72[o + 2],
+            raw72[o + 3],
+            raw72[o + 4],
+            raw72[o + 5],
+            raw72[o + 6],
+            raw72[o + 7],
+        ])
+    };
+
+    let m11 = rd(0);
+    let m12 = rd(1);
+    let m21 = rd(3);
+    let m22 = rd(4);
+    let dx = rd(6);
+    let dy = rd(7);
+
+    if m11.is_finite()
+        && m12.is_finite()
+        && m21.is_finite()
+        && m22.is_finite()
+        && dx.is_finite()
+        && dy.is_finite()
+    {
+        Some(Pur2Matrix {
+            m11,
+            m12,
+            m21,
+            m22,
+            dx,
+            dy,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_qpainterpath_bbox(bytes: &[u8]) -> Option<(f64, f64, f64, f64)> {
+    const MARKER: &[u8] = b"QPainterPath\0";
+    let idx = bytes.windows(MARKER.len()).position(|w| w == MARKER)?;
+    let mut p = idx + MARKER.len();
+    if p + 4 > bytes.len() {
+        return None;
+    }
+    let cnt = u32::from_be_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]) as usize;
+    p += 4;
+    if cnt == 0 || cnt > 4096 {
+        return None;
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any = false;
+
+    for _ in 0..cnt {
+        if p + 20 > bytes.len() {
+            break;
+        }
+        let x = f64::from_be_bytes([
+            bytes[p + 4],
+            bytes[p + 5],
+            bytes[p + 6],
+            bytes[p + 7],
+            bytes[p + 8],
+            bytes[p + 9],
+            bytes[p + 10],
+            bytes[p + 11],
+        ]);
+        let y = f64::from_be_bytes([
+            bytes[p + 12],
+            bytes[p + 13],
+            bytes[p + 14],
+            bytes[p + 15],
+            bytes[p + 16],
+            bytes[p + 17],
+            bytes[p + 18],
+            bytes[p + 19],
+        ]);
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            any = true;
+        }
+        p += 20;
+    }
+
+    if any && max_x > min_x + 0.5 && max_y > min_y + 0.5 {
+        Some((min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
+}
+
+pub fn sniff_image_ext(bytes: &[u8], fallback_fmt: Option<&str>) -> &'static str {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return "png";
+    }
+    if bytes.len() >= 3 && &bytes[..3] == b"\xFF\xD8\xFF" {
+        return "jpg";
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "webp";
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a") {
+        return "gif";
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return "bmp";
+    }
+    if bytes.len() >= 4 && (&bytes[..4] == b"II*\0" || &bytes[..4] == b"MM\0*") {
+        return "tif";
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        return "avif";
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b"8BPS" {
+        return "psd";
+    }
+    if bytes.len() >= 4 && &bytes[..4] == b"qoif" {
+        return "qoi";
+    }
+
+    if let Some(fmt) = fallback_fmt {
+        match fmt.trim().to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" | "jfif" => return "jpg",
+            "png" => return "png",
+            "webp" => return "webp",
+            "gif" => return "gif",
+            "bmp" => return "bmp",
+            "tif" | "tiff" => return "tif",
+            "avif" => return "avif",
+            "psd" => return "psd",
+            "svg" => return "svg",
+            "qoi" => return "qoi",
+            "tga" => return "tga",
+            _ => {}
+        }
+    }
+
+    "jpg"
+}
+
+fn clean_pur2_item_filename(
+    source: Option<&str>,
+    origin: Option<&str>,
+    item_name: Option<&str>,
+    fallback_idx: usize,
+    ext: &str,
+) -> String {
+    for candidate in [source, origin] {
+        if let Some(s) = candidate {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let tail = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+                if !tail.is_empty() {
+                    if tail.contains('.') {
+                        return tail.to_string();
+                    } else {
+                        return format!("{}.{}", tail, ext);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(name) = item_name {
+        let n = name.trim();
+        if !n.is_empty() {
+            if n.to_ascii_lowercase().ends_with(&format!(".{}", ext)) {
+                return n.to_string();
+            }
+            return format!("{}.{}", n, ext);
+        }
+    }
+
+    format!("pur_ref_{:03}.{}", fallback_idx + 1, ext)
+}
+
+#[derive(Clone)]
+struct Pur2ItemNode {
+    parent: i64,
+    name: Option<String>,
+    local_transform: Pur2Matrix,
+    z: f64,
+}
+
+fn resolve_pur2_world_transform(
+    item_id: i64,
+    nodes: &HashMap<i64, Pur2ItemNode>,
+) -> Pur2Matrix {
+    let mut acc = Pur2Matrix::identity();
+    let mut cur_id = item_id;
+    let mut depth = 0usize;
+
+    while let Some(node) = nodes.get(&cur_id) {
+        acc = acc.then(&node.local_transform);
+        if node.parent < 0 || node.parent == cur_id || depth >= 32 {
+            break;
+        }
+        cur_id = node.parent;
+        depth += 1;
+    }
+
+    acc
+}
+
+fn strip_simple_qt_html(s: &str) -> String {
+    let trimmed = s.trim();
+    if !trimmed.contains('<') || !trimmed.contains('>') {
+        return trimmed.to_string();
+    }
+    let normalized = trimmed
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("</p>", "\n");
+
+    // Если есть блок <body>...</body>, берём только тело документа (без CSS из <style>)
+    let body_slice = if let Some(b_start) = normalized.to_ascii_lowercase().find("<body") {
+        let after_tag = normalized[b_start..]
+            .find('>')
+            .map(|k| b_start + k + 1)
+            .unwrap_or(b_start);
+        let b_end = normalized
+            .to_ascii_lowercase()
+            .rfind("</body>")
+            .unwrap_or(normalized.len());
+        &normalized[after_tag.min(b_end)..b_end]
+    } else {
+        normalized.as_str()
+    };
+
+    let mut out = String::with_capacity(body_slice.len());
+    let mut in_tag = false;
+    for ch in body_slice.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .trim()
+        .to_string()
+}
+
+fn sql_table_exists(conn: &Connection, table_name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [table_name],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|c| c > 0)
+    .unwrap_or(false)
+}
+
+fn extract_pur2_sqlite_blobs(sqlite_bytes: &[u8]) -> anyhow::Result<Vec<CarvedPurBlob>> {
+    let temp = TempSqliteGuard::from_bytes(sqlite_bytes)?;
+    let conn = Connection::open(&temp.path)?;
+
+    if !sql_table_exists(&conn, "images") {
+        anyhow::bail!("В SQLite-базе .pur отсутствует таблица images");
+    }
+
+    let has_items = sql_table_exists(&conn, "items") && sql_table_exists(&conn, "items_images");
+    let mut blobs = Vec::new();
+
+    if has_items {
+        let mut stmt = conn.prepare(
+            "SELECT im.format, im.data
+             FROM images im
+             WHERE EXISTS (SELECT 1 FROM items_images ii JOIN items it ON it.id = ii.id WHERE ii.image = im.id)
+             ORDER BY (SELECT MIN(it.z) FROM items_images ii JOIN items it ON it.id = ii.id WHERE ii.image = im.id) ASC, im.id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let fmt: Option<String> = row.get(0).ok();
+            if let Some(data) = extract_qt_latin1_or_blob(row.get_ref(1)?) {
+                if data.len() >= 16 {
+                    let ext = sniff_image_ext(&data, fmt.as_deref());
+                    blobs.push(CarvedPurBlob {
+                        ext,
+                        byte_range: (0, 0),
+                        data,
+                    });
+                }
+            }
+        }
+    }
+
+    if blobs.is_empty() {
+        let mut stmt = conn.prepare("SELECT format, data FROM images ORDER BY id ASC")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let fmt: Option<String> = row.get(0).ok();
+            if let Some(data) = extract_qt_latin1_or_blob(row.get_ref(1)?) {
+                if data.len() >= 16 {
+                    let ext = sniff_image_ext(&data, fmt.as_deref());
+                    blobs.push(CarvedPurBlob {
+                        ext,
+                        byte_range: (0, 0),
+                        data,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(blobs)
+}
+
+fn load_pur2_sqlite_scene(
+    fname: &str,
+    sqlite_bytes: &[u8],
+    tracker: Option<&ImportProgressTracker>,
+) -> anyhow::Result<LoadedProjectScene> {
+    struct RawImageRow {
+        img_id: i64,
+        origin: Option<String>,
+        source: Option<String>,
+        ext: &'static str,
+        data: Vec<u8>,
+    }
+
+    struct PlacementRow {
+        item_id: i64,
+        image_id: i64,
+        image_transform: Option<Pur2Matrix>,
+        image_bounds: Option<(f64, f64, f64, f64)>,
+    }
+
+    struct DecodedImageAsset {
+        media_source: MediaSource,
+        orig_dims: (u32, u32),
+        byte_len: u64,
+        lod: Arc<LodPyramid>,
+        fp: DedupFingerprint,
+    }
+
+    let (item_nodes, placements, raw_images, raw_notes) = {
+        let temp = TempSqliteGuard::from_bytes(sqlite_bytes)?;
+        let conn = Connection::open(&temp.path)?;
+
+        if !sql_table_exists(&conn, "images") {
+            anyhow::bail!("В SQLite-базе .pur отсутствует таблица images");
+        }
+
+        let mut nodes: HashMap<i64, Pur2ItemNode> = HashMap::new();
+        if sql_table_exists(&conn, "items") {
+            let mut stmt = conn.prepare("SELECT id, parent, name, transform, z FROM items")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let parent: i64 = row.get::<_, Option<i64>>(1)?.unwrap_or(-1);
+                let name: Option<String> = row.get(2).ok();
+                let local_transform = extract_qt_latin1_or_blob(row.get_ref(3)?)
+                    .and_then(|b| parse_qvariant_qtransform(&b))
+                    .unwrap_or_else(Pur2Matrix::identity);
+                let z: f64 = row.get::<_, Option<f64>>(4)?.unwrap_or(0.0);
+                nodes.insert(
+                    id,
+                    Pur2ItemNode {
+                        parent,
+                        name,
+                        local_transform,
+                        z,
+                    },
+                );
+            }
+        }
+
+        let mut placements: Vec<PlacementRow> = Vec::new();
+        if sql_table_exists(&conn, "items_images") {
+            let mut stmt =
+                conn.prepare("SELECT id, image, image_transform, image_bounds FROM items_images")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let item_id: i64 = row.get(0)?;
+                if !nodes.is_empty() && !nodes.contains_key(&item_id) {
+                    continue;
+                }
+                let image_id: i64 = row.get(1)?;
+                let image_transform = extract_qt_latin1_or_blob(row.get_ref(2)?)
+                    .and_then(|b| parse_qvariant_qtransform(&b));
+                let image_bounds = extract_qt_latin1_or_blob(row.get_ref(3)?)
+                    .and_then(|b| parse_qpainterpath_bbox(&b));
+                placements.push(PlacementRow {
+                    item_id,
+                    image_id,
+                    image_transform,
+                    image_bounds,
+                });
+            }
+        }
+
+        placements.sort_by(|a, b| {
+            let za = nodes.get(&a.item_id).map(|n| n.z).unwrap_or(0.0);
+            let zb = nodes.get(&b.item_id).map(|n| n.z).unwrap_or(0.0);
+            za.partial_cmp(&zb)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+
+        let referenced_ids: HashSet<i64> = placements.iter().map(|p| p.image_id).collect();
+
+        let mut images_vec: Vec<RawImageRow> = Vec::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT id, origin, source, format, data FROM images ORDER BY id ASC")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let img_id: i64 = row.get(0)?;
+                if !referenced_ids.is_empty() && !referenced_ids.contains(&img_id) {
+                    continue;
+                }
+                let origin: Option<String> = row.get(1).ok();
+                let source: Option<String> = row.get(2).ok();
+                let fmt: Option<String> = row.get(3).ok();
+                let Some(data) = extract_qt_latin1_or_blob(row.get_ref(4)?) else {
+                    continue;
+                };
+                if data.len() < 16 {
+                    continue;
+                }
+                let ext = sniff_image_ext(&data, fmt.as_deref());
+                images_vec.push(RawImageRow {
+                    img_id,
+                    origin,
+                    source,
+                    ext,
+                    data,
+                });
+            }
+        }
+
+        let mut notes_vec: Vec<(i64, String)> = Vec::new();
+        if sql_table_exists(&conn, "items_notes") {
+            if let Ok(mut stmt) = conn.prepare("SELECT id, text FROM items_notes ORDER BY id ASC") {
+                if let Ok(mut rows) = stmt.query([]) {
+                    while let Ok(Some(row)) = rows.next() {
+                        let nid: i64 = row.get(0).unwrap_or(-1);
+                        let raw_text: Option<String> = row.get(1).ok();
+                        if let Some(txt) = raw_text {
+                            let clean = strip_simple_qt_html(&txt);
+                            if !clean.is_empty() && (nodes.is_empty() || nodes.contains_key(&nid)) {
+                                notes_vec.push((nid, clean));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (nodes, placements, images_vec, notes_vec)
+    };
+
+    if raw_images.is_empty() && raw_notes.is_empty() {
+        anyhow::bail!("В сцене PureRef 2.x не найдено встроенных изображений");
+    }
+
+    if let Some(t) = tracker {
+        t.set_phase(format!("Декодирование «{}»", fname), raw_images.len());
+    }
+
+    // Сопоставляем каждому `image_id` имя элемента со сцены на случай, если путь `source`/`origin` пуст
+    let mut first_item_name_for_img: HashMap<i64, String> = HashMap::new();
+    for pl in &placements {
+        if !first_item_name_for_img.contains_key(&pl.image_id) {
+            if let Some(n) = item_nodes.get(&pl.item_id).and_then(|node| node.name.as_ref()) {
+                first_item_name_for_img.insert(pl.image_id, n.clone());
+            }
+        }
+    }
+
+    // Параллельно декодируем уникальные оригиналы на всех ядрах CPU
+    let decoded_raw: Vec<
+        Option<(
+            i64,
+            String,
+            &'static str,
+            Vec<u8>,
+            (u32, u32),
+            Arc<LodPyramid>,
+            DedupFingerprint,
+        )>,
+    > = raw_images
+        .into_par_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            if tracker.map_or(false, |t| t.is_cancelled()) {
+                return None;
+            }
+            let item_name_hint = first_item_name_for_img.get(&row.img_id).map(|s| s.as_str());
+            let out = decode_for_canvas_lod(row.ext, &row.data)
+                .ok()
+                .map(|(orig_dims, scaled_bmp)| {
+                    let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
+                    let exact_hash = Some(compute_blake3(&row.data));
+                    let ref_bmp = &lod.thumb_bmp;
+                    let visual_phash = if ref_bmp.width > 0 && ref_bmp.height > 0 {
+                        Some(compute_dct_phash(&ref_bmp.rgba, ref_bmp.width, ref_bmp.height))
+                    } else {
+                        None
+                    };
+                    let fp = DedupFingerprint {
+                        exact_hash,
+                        visual_phash,
+                    };
+                    let label = clean_pur2_item_filename(
+                        row.source.as_deref(),
+                        row.origin.as_deref(),
+                        item_name_hint,
+                        idx,
+                        row.ext,
+                    );
+                    (row.img_id, label, row.ext, row.data, orig_dims, lod, fp)
+                });
+            if let Some(t) = tracker {
+                t.inc();
+            }
+            out
+        })
+        .collect();
+
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Загрузка сцены .pur отменена пользователем");
+    }
+
+    let mut dedup_registry = DedupRegistry::new();
+    let mut assets_by_id: HashMap<i64, DecodedImageAsset> = HashMap::new();
+    let mut ordered_fallback_ids: Vec<i64> = Vec::new();
+
+    for entry in decoded_raw.into_iter().flatten() {
+        let (img_id, label, ext, img_bytes, orig_dims, lod, fp) = entry;
+        let byte_len = img_bytes.len() as u64;
+        dedup_registry.register_fingerprint(fp);
+        let media_source = register_embedded_asset(label, ext.to_string(), img_bytes);
+        ordered_fallback_ids.push(img_id);
+        assets_by_id.insert(
+            img_id,
+            DecodedImageAsset {
+                media_source,
+                orig_dims,
+                byte_len,
+                lod,
+                fp,
+            },
+        );
+    }
+
+    if assets_by_id.is_empty() && raw_notes.is_empty() {
+        anyhow::bail!("Не удалось декодировать встроенные изображения из сцены PureRef 2.x");
+    }
+
+    let mut items: Vec<CanvasItem> = Vec::new();
+
+    if !placements.is_empty() {
+        for (seq_idx, pl) in placements.iter().enumerate() {
+            let Some(asset) = assets_by_id.get(&pl.image_id) else {
+                continue;
+            };
+            let (orig_w, orig_h) = asset.orig_dims;
+            let w_f = (orig_w.max(1)) as f64;
+            let h_f = (orig_h.max(1)) as f64;
+
+            let world_t = resolve_pur2_world_transform(pl.item_id, &item_nodes);
+            let img_t = pl.image_transform.unwrap_or(Pur2Matrix {
+                m11: 1.0,
+                m12: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                dx: -w_f * 0.5,
+                dy: -h_f * 0.5,
+            });
+
+            let default_bounds = (-w_f * 0.5, -h_f * 0.5, w_f * 0.5, h_f * 0.5);
+            let (bx0, by0, bx1, by1) = pl.image_bounds.unwrap_or(default_bounds);
+
+            // Вычисляем нормализованную рамку обрезки `crop_uv` в координатах исходных пикселей `[0..W] × [0..H]`
+            let crop_uv = if let Some(inv_img) = img_t.invert() {
+                let corners = [
+                    inv_img.map_point(bx0, by0),
+                    inv_img.map_point(bx1, by0),
+                    inv_img.map_point(bx1, by1),
+                    inv_img.map_point(bx0, by1),
+                ];
+                let px_min = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+                let py_min = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+                let px_max = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+                let py_max = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+
+                let raw_uv = [
+                    (px_min / w_f).clamp(0.0, 1.0) as f32,
+                    (py_min / h_f).clamp(0.0, 1.0) as f32,
+                    (px_max / w_f).clamp(0.0, 1.0) as f32,
+                    (py_max / h_f).clamp(0.0, 1.0) as f32,
+                ];
+                if (raw_uv[0] - 0.0).abs() < 0.002
+                    && (raw_uv[1] - 0.0).abs() < 0.002
+                    && (raw_uv[2] - 1.0).abs() < 0.002
+                    && (raw_uv[3] - 1.0).abs() < 0.002
+                {
+                    [0.0, 0.0, 1.0, 1.0]
+                } else {
+                    sanitize_crop_uv(raw_uv)
+                }
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+
+            let sx_world = (world_t.m11 * world_t.m11 + world_t.m12 * world_t.m12)
+                .sqrt()
+                .max(1e-4);
+            let sy_world = (world_t.m21 * world_t.m21 + world_t.m22 * world_t.m22)
+                .sqrt()
+                .max(1e-4);
+            let sx_img = (img_t.m11 * img_t.m11 + img_t.m12 * img_t.m12)
+                .sqrt()
+                .max(1e-4);
+            let sy_img = (img_t.m21 * img_t.m21 + img_t.m22 * img_t.m22)
+                .sqrt()
+                .max(1e-4);
+
+            let bw = (bx1 - bx0).abs().max(1.0);
+            let bh = (by1 - by0).abs().max(1.0);
+            let disp_w = (bw * sx_world).max(8.0) as f32;
+            let disp_h = (bh * sy_world).max(8.0) as f32;
+            let uncropped_w = (w_f * sx_img * sx_world).max(8.0) as f32;
+            let uncropped_h = (h_f * sy_img * sy_world).max(8.0) as f32;
+
+            let cx_local = (bx0 + bx1) * 0.5;
+            let cy_local = (by0 + by1) * 0.5;
+            let (cx_world, cy_world) = world_t.map_point(cx_local, cy_local);
+            let pos = Vec2::new(
+                cx_world as f32 - disp_w * 0.5,
+                cy_world as f32 - disp_h * 0.5,
+            );
+
+            // Извлекаем отражение (`flip_x` / `flip_y`) и угол поворота из суммарной линейной матрицы
+            let combined = img_t.then(&world_t);
+            let mut l11 = combined.m11;
+            let mut l12 = combined.m12;
+            let l21 = combined.m21;
+            let l22 = combined.m22;
+            let det = l11 * l22 - l12 * l21;
+
+            let mut flip_x = false;
+            let mut flip_y = false;
+            if det < 0.0 {
+                if l22 < 0.0 && l11 > 0.0 && l12.abs() <= l11.abs() * 0.25 {
+                    flip_y = true;
+                } else {
+                    flip_x = true;
+                    l11 = -l11;
+                    l12 = -l12;
+                }
+            }
+
+            let mut rot_deg = l12.atan2(l11).to_degrees() as f32;
+            if rot_deg.abs() < 0.05 {
+                rot_deg = 0.0;
+            }
+
+            let id = (seq_idx + 1) as u64;
+            let mut item = CanvasItem::new(
+                id,
+                asset.media_source.clone(),
+                pos,
+                Vec2::new(disp_w, disp_h),
+                asset.orig_dims,
+                asset.byte_len,
+                id as i64,
+                Arc::clone(&asset.lod),
+            );
+            item.uncropped_size = Vec2::new(uncropped_w, uncropped_h);
+            item.crop_uv = crop_uv;
+            item.flip_x = flip_x;
+            item.flip_y = flip_y;
+            item.rotation_deg = rot_deg;
+            item.dedup_fp = asset.fp;
+            if item.has_nondestructive_transform() {
+                item.refresh_transform_cache(false);
+            }
+            items.push(item);
+        }
+    } else {
+        let sizes: Vec<Vec2> = ordered_fallback_ids
+            .iter()
+            .filter_map(|id| assets_by_id.get(id))
+            .map(|a| initial_canvas_display_size(a.orig_dims.0, a.orig_dims.1))
+            .collect();
+        let positions =
+            compute_drop_grid_positions(Vec2::new(600.0, 400.0), &sizes, DEFAULT_LAYOUT_GAP);
+
+        for (idx, ((img_id, pos), sz)) in ordered_fallback_ids
+            .iter()
+            .zip(positions.into_iter())
+            .zip(sizes.into_iter())
+            .enumerate()
+        {
+            if let Some(asset) = assets_by_id.get(img_id) {
+                let id = (idx + 1) as u64;
+                let mut item = CanvasItem::new(
+                    id,
+                    asset.media_source.clone(),
+                    pos,
+                    sz,
+                    asset.orig_dims,
+                    asset.byte_len,
+                    id as i64,
+                    Arc::clone(&asset.lod),
+                );
+                item.dedup_fp = asset.fp;
+                items.push(item);
+            }
+        }
+    }
+
+    // Переносим текстовые заметки из `items_notes`, если они есть на доске PureRef 2.x
+    let mut annotations: Vec<AnnotationItem> = Vec::new();
+    let base_z = (items.len() as i64) + 1;
+    for (n_idx, (note_item_id, text_body)) in raw_notes.into_iter().enumerate() {
+        let world_t = resolve_pur2_world_transform(note_item_id, &item_nodes);
+        let scale = (world_t.m11 * world_t.m11 + world_t.m12 * world_t.m12)
+            .sqrt()
+            .clamp(0.25, 16.0) as f32;
+        let font_size = (DEFAULT_TEXT_FONT_SIZE * scale).clamp(12.0, 240.0);
+        let box_sz = estimate_text_box_size(&text_body, font_size);
+        let pos = Vec2::new(
+            world_t.dx as f32 - box_sz.x * 0.5,
+            world_t.dy as f32 - box_sz.y * 0.5,
+        );
+        let ann_id = (n_idx + 1) as u64;
+        annotations.push(AnnotationItem {
+            id: ann_id,
+            z_index: base_z + (n_idx as i64),
+            color: AnnotationColor::Slate,
+            thickness: StrokeThickness::Medium,
+            kind: AnnotationKind::PlainText {
+                position: pos,
+                size: box_sz,
+                text: text_body,
+                font_size,
+            },
+        });
+    }
+
+    let (camera_offset, camera_zoom) = compute_initial_camera_for_scene(&items, &annotations);
+
+    let status_summary = if annotations.is_empty() {
+        format!(
+            "Импортирован «{}» [PureRef 2.x]: {} фото (раскладка сохранена)",
+            fname,
+            items.len()
+        )
+    } else {
+        format!(
+            "Импортирован «{}» [PureRef 2.x]: {} фото, {} заметок",
+            fname,
+            items.len(),
+            annotations.len()
+        )
+    };
+
+    Ok(LoadedProjectScene {
+        project_path: None,
+        storage_mode: ProjectStorageMode::EmbedAll,
+        items,
+        annotations,
+        camera_offset,
+        camera_zoom,
         dedup_mode: DedupMode::ExactOnly,
         dedup_registry,
         magnetic_snap_enabled: true,
@@ -439,7 +1503,7 @@ const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 768 * 1024 * 1024;
 /// Суммарный потолок распаковки по всем сжатым блокам одного `.pur`-файла (2 ГБ).
 const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-/// Результат разбора контейнера PureRef: чистые встроенные оригиналы и (если найдены) мировые координаты `QTransform`.
+/// Результат разбора контейнера PureRef 1.x / потокового буфера: чистые встроенные оригиналы и мировые координаты `QTransform`.
 struct PurExtractionResult {
     blobs: Vec<CarvedPurBlob>,
     position_hints: Option<Vec<Vec2>>,
@@ -447,6 +1511,14 @@ struct PurExtractionResult {
 
 fn detect_pureref_v2_header(raw: &[u8]) -> bool {
     if raw.len() >= 16 {
+        // 1. Нативный UTF-16BE заголовок PureRef 2.x (`00 00 00 06 00 32 00 2E ...` = `"2.0"` / `"2.1"`)
+        let ver_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        if (4..=16).contains(&ver_len) && ver_len % 2 == 0 && 4 + ver_len <= raw.len() {
+            if raw[4] == 0x00 && raw[5] == b'2' && raw[6] == 0x00 && raw[7] == b'.' {
+                return true;
+            }
+        }
+        // 2. ASCII-заголовок `"PureRef 2.x"`
         let head = &raw[..16.min(raw.len())];
         if head.windows(7).any(|w| w.eq_ignore_ascii_case(b"pureref")) {
             let v_bytes = &raw[..32.min(raw.len())];
@@ -462,7 +1534,35 @@ fn detect_pureref_v2_header(raw: &[u8]) -> bool {
     false
 }
 
-/// Извлекает встроенные изображения (`PNG`, `JPEG`, `WebP`, `GIF`) без диапазонов (совместимая обёртка).
+/// Проверяет, является ли первый извлечённый кадр служебным квадратным коллажем-миниатюрой PureRef (`<= 512×512` в начале файла).
+fn is_probable_header_collage_blob(blob: &CarvedPurBlob) -> bool {
+    if blob.byte_range.0 >= 16_384 || blob.data.len() > 96 * 1024 {
+        return false;
+    }
+
+    let dims: Option<(u32, u32)> = if blob.ext == "jpg" {
+        inspect_jpeg_stream(&blob.data).map(|info| (info.width, info.height))
+    } else if blob.ext == "png" && blob.data.len() >= 24 && &blob.data[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([blob.data[16], blob.data[17], blob.data[18], blob.data[19]]);
+        let h = u32::from_be_bytes([blob.data[20], blob.data[21], blob.data[22], blob.data[23]]);
+        Some((w, h))
+    } else {
+        image::ImageReader::new(Cursor::new(&blob.data))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok())
+    };
+
+    if let Some((w, h)) = dims {
+        if w == h && (16..=512).contains(&w) {
+            return true;
+        }
+    }
+
+    blob.byte_range.0 < 4096 && blob.data.len() < 48 * 1024
+}
+
+/// Извлекает встроенные изображения (`PNG`, `JPEG`, `WebP`, `GIF`, ...) без диапазонов (совместимая обёртка для потокового импорта).
 pub fn carve_embedded_images_from_pur(raw: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     carve_embedded_images_with_ranges(raw)
         .into_iter()
@@ -470,12 +1570,50 @@ pub fn carve_embedded_images_from_pur(raw: &[u8]) -> Vec<(&'static str, Vec<u8>)
         .collect()
 }
 
-/// Извлекает встроенные оригиналы с их байтовыми диапазонами как из сжатых `zstd`/`zlib` (`qCompress`) блоков
-/// PureRef 1.x / 2.x, так и из несжатых участков, отсекая мелкий заголовочный коллаж-превью и не сканируя
-/// сырые stored-блоки внутри сжатых потоков (что ранее ломало крупные JPEG в полосы и серые квадраты).
+/// Извлекает встроенные оригиналы с их байтовыми диапазонами:
+/// - для `PUREREF1` — напрямую из структурированных записей;
+/// - для PureRef `2.x` (`SQLite 3`) — напрямую из таблицы `images` собранной SQLite-базы (без 4 КБ разрывов, без `freelist` и без коллажа `256×256`);
+/// - для PureRef `1.x` — из сжатых `zstd`/`zlib` (`qCompress`) и несжатых потоков с отсечением заголовочного коллажа.
 pub fn carve_embedded_images_with_ranges(raw: &[u8]) -> Vec<CarvedPurBlob> {
+    if raw.starts_with(REFLOUPE_PUR_V1_MAGIC) {
+        if let Ok(scene) = load_structured_pur_v1(Path::new("embedded.pur"), raw, None) {
+            let mut out = Vec::with_capacity(scene.items.len());
+            for item in scene.items {
+                if let Ok(bytes) = item.source.read_bytes() {
+                    let ext = sniff_image_ext(&bytes, Some("png"));
+                    out.push(CarvedPurBlob {
+                        ext,
+                        byte_range: (0, 0),
+                        data: (*bytes).clone(),
+                    });
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    if let Some(sqlite_bytes) = reconstruct_pureref2_sqlite_bytes(raw) {
+        if let Ok(blobs) = extract_pur2_sqlite_blobs(&sqlite_bytes) {
+            if !blobs.is_empty() {
+                return blobs;
+            }
+        }
+    }
+
     let is_pur2 = detect_pureref_v2_header(raw);
     extract_pur_scene_payload(raw, is_pur2).blobs
+}
+
+fn is_valid_zlib_header(cmf: u8, flg: u8) -> bool {
+    let method = cmf & 0x0F;
+    let cinfo = cmf >> 4;
+    if method != 8 || cinfo > 7 || (flg & 0x20) != 0 {
+        return false;
+    }
+    let check = ((cmf as u16) << 8) | (flg as u16);
+    check % 31 == 0
 }
 
 fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractionResult {
@@ -484,10 +1622,7 @@ fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractio
     let mut compressed_pos_hints: Option<Vec<Vec2>> = None;
     let mut total_decompressed_budget = 0usize;
 
-    // Фаза 1: ВСЕГДА сначала распаковываем сжатые потоки `zstd` и `zlib`/`qCompress`!
-    // В `zlib` несжимаемые JPEG > 64 КБ разбиваются на stored-блоки со служебным заголовком `00 FF FF 00 00`
-    // каждые 65535 байт. Прямой скан сырого файла проскакивал через `FF FF 00` как через byte-stuffing JPEG,
-    // выдавая битые кадры с цветными полосами и серыми полями — распаковка до скана полностью решает проблему.
+    // Фаза 1: Распаковываем сжатые потоки `zstd` и `zlib`/`qCompress` до сканирования сырого буфера.
     let mut i = 0usize;
     while i + 16 <= raw.len() && total_decompressed_budget < MAX_TOTAL_DECOMPRESSED_BYTES {
         // 1. Zstd frame (`28 B5 2F FD`) с точным измерением длины фрейма по RFC 8878
@@ -527,11 +1662,14 @@ fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractio
             }
         }
 
-        // 2. Qt `qCompress` / `zlib` stream (`78 01 / 5E / 9C / DA`), исключая IDAT внутри несжатых PNG
-        if raw[i] == 0x78
-            && matches!(raw[i + 1], 0x01 | 0x5E | 0x9C | 0xDA)
-            && !(i >= 4 && &raw[i - 4..i] == b"IDAT")
-        {
+        // 2. Qt `qCompress` / `zlib` stream (включая все валидные окна `zlib` 0x08..=0x78), исключая IDAT внутри PNG
+        let standard_78 = raw[i] == 0x78 && matches!(raw[i + 1], 0x01 | 0x5E | 0x9C | 0xDA);
+        let qcompress_prefixed = i >= 4 && is_valid_zlib_header(raw[i], raw[i + 1]) && {
+            let expected_uncomp =
+                u32::from_be_bytes([raw[i - 4], raw[i - 3], raw[i - 2], raw[i - 1]]) as usize;
+            (64..=MAX_DECOMPRESSED_BLOCK_BYTES).contains(&expected_uncomp)
+        };
+        if (standard_78 || qcompress_prefixed) && !(i >= 4 && &raw[i - 4..i] == b"IDAT") {
             let remaining_cap = MAX_TOTAL_DECOMPRESSED_BYTES
                 .saturating_sub(total_decompressed_budget)
                 .min(MAX_DECOMPRESSED_BLOCK_BYTES);
@@ -564,7 +1702,6 @@ fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractio
                         continue;
                     }
                 }
-                // Если это был валидный сжатый блок метаданных (>= 64 байт сжатых данных без картинок), перепрыгиваем его
                 if consumed >= 64 {
                     i = (i + consumed).min(raw.len());
                     continue;
@@ -590,7 +1727,7 @@ fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractio
         }
     }
 
-    // Фаза 3: Отсекаем мелкую заголовочную иконку-коллаж PureRef, если есть настоящие кадры сцены
+    // Фаза 3: Отсекаем мелкую заголовочную иконку-коллаж PureRef (и для 1.x, и для 2.x)
     if !compressed_blobs.is_empty() {
         let first_comp_start = compressed_ranges
             .first()
@@ -604,8 +1741,8 @@ fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractio
         let filtered_raw: Vec<CarvedPurBlob> = raw_blobs
             .into_iter()
             .filter(|b| {
-                // Если перед первым сжатым блоком лежит 1–2 картинки в заголовке — это превью-коллаж для Проводника
                 !(header_blobs_count <= 2 && b.byte_range.0 < first_comp_start)
+                    && !is_probable_header_collage_blob(b)
             })
             .collect();
 
@@ -625,13 +1762,8 @@ fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractio
         };
     }
 
-    // Несжатый `.pur`: если в заголовке PureRef 2.x (< 4 КБ от начала) лежит мелкий коллаж-превью (< 64 КБ),
-    // а далее идут полноценные кадры — отбрасываем заголовочную миниатюру
-    if is_probable_pur2
-        && raw_blobs.len() >= 2
-        && raw_blobs[0].byte_range.0 < 4096
-        && raw_blobs[0].data.len() < 64 * 1024
-    {
+    // Несжатый `.pur` (1.x или 2.x): отбрасываем заголовочный квадратный коллаж-превью для Проводника
+    if raw_blobs.len() >= 2 && is_probable_header_collage_blob(&raw_blobs[0]) {
         raw_blobs.remove(0);
     }
 
@@ -648,19 +1780,20 @@ fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractio
     }
 }
 
-/// Строит дополняющие промежутки в `[0, total_len)` вне списка отсортированных интервалов `excluded`.
 fn invert_ranges(total_len: usize, excluded: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut gaps = Vec::with_capacity(excluded.len() + 1);
+    if excluded.is_empty() {
+        return vec![(0, total_len)];
+    }
+    let mut sorted = excluded.to_vec();
+    sorted.sort_by_key(|r| r.0);
+
+    let mut gaps = Vec::with_capacity(sorted.len() + 1);
     let mut cursor = 0usize;
-    for &(start, end) in excluded {
-        let s = start.min(total_len);
-        let e = end.min(total_len);
+    for (s, e) in sorted {
         if s > cursor {
-            gaps.push((cursor, s));
+            gaps.push((cursor, s.min(total_len)));
         }
-        if e > cursor {
-            cursor = e;
-        }
+        cursor = cursor.max(e).min(total_len);
     }
     if cursor < total_len {
         gaps.push((cursor, total_len));
@@ -668,68 +1801,59 @@ fn invert_ranges(total_len: usize, excluded: &[(usize, usize)]) -> Vec<(usize, u
     gaps
 }
 
-/// Точно измеряет длину одного Zstandard-фрейма по спецификации RFC 8878 (заголовок + блоки + checksum),
-/// чтобы передавать в `zstd::Decoder` чистый срез без хвостовых метаданных и мгновенно отсекать ложные совпадения.
+/// Точно измеряет длину одного `zstd`-фрейма по заголовку и 3-байтовым заголовкам блоков RFC 8878.
 fn measure_zstd_frame(slice: &[u8]) -> Option<usize> {
     if slice.len() < 9 || slice[0..4] != [0x28, 0xB5, 0x2F, 0xFD] {
         return None;
     }
 
     let fhd = slice[4];
-    // Бит 3 (Reserved) по RFC 8878 обязан быть 0
     if (fhd & 0x08) != 0 {
         return None;
     }
 
-    let fcs_flag = (fhd >> 6) & 0x03;
-    let single_segment = ((fhd >> 5) & 0x01) != 0;
-    let content_checksum = ((fhd >> 2) & 0x01) != 0;
-    let dict_id_flag = (fhd & 0x03) as usize;
+    let single_segment = (fhd & 0x20) != 0;
+    let content_checksum = (fhd & 0x04) != 0;
+    let dict_id_flag = fhd & 0x03;
+    let fcs_flag = fhd >> 6;
 
     let mut p = 5usize;
     if !single_segment {
-        p = p.checked_add(1)?;
+        p += 1;
     }
 
-    let dict_id_size = match dict_id_flag {
+    let dict_id_len = match dict_id_flag {
         0 => 0,
         1 => 1,
         2 => 2,
-        3 => 4,
-        _ => return None,
+        _ => 4,
     };
-    p = p.checked_add(dict_id_size)?;
+    p += dict_id_len;
 
-    let fcs_size = if single_segment {
-        match fcs_flag {
-            0 => 1,
-            1 => 2,
-            2 => 4,
-            3 => 8,
-            _ => return None,
+    let fcs_len = match fcs_flag {
+        0 => {
+            if single_segment {
+                1
+            } else {
+                0
+            }
         }
-    } else {
-        match fcs_flag {
-            0 => 0,
-            1 => 2,
-            2 => 4,
-            3 => 8,
-            _ => return None,
-        }
+        1 => 2,
+        2 => 4,
+        _ => 8,
     };
-    p = p.checked_add(fcs_size)?;
+    p += fcs_len;
 
-    if p >= slice.len() {
+    if p + 3 > slice.len() {
         return None;
     }
 
-    let mut block_count = 0usize;
     loop {
-        if p + 3 > slice.len() || block_count > 65_536 {
+        if p + 3 > slice.len() {
             return None;
         }
-        block_count += 1;
-        let hdr = (slice[p] as u32) | ((slice[p + 1] as u32) << 8) | ((slice[p + 2] as u32) << 16);
+        let hdr =
+            (slice[p] as u32) | ((slice[p + 1] as u32) << 8) | ((slice[p + 2] as u32) << 16);
         p += 3;
 
         let last_block = (hdr & 1) != 0;
@@ -741,10 +1865,10 @@ fn measure_zstd_frame(slice: &[u8]) -> Option<usize> {
         }
 
         let payload_len = match block_type {
-            0 => block_size, // Raw_Block
-            1 => 1,          // RLE_Block
-            2 => block_size, // Compressed_Block
-            _ => return None, // Reserved
+            0 => block_size,
+            1 => 1,
+            2 => block_size,
+            _ => return None,
         };
 
         p = p.checked_add(payload_len)?;
@@ -789,7 +1913,6 @@ fn decode_zstd_exact_frame(frame_slice: &[u8], max_out: usize) -> Option<Vec<u8>
                 }
             }
             Err(_) => {
-                // Если поток успел выдать валидные данные до хвостового сбоя — сохраняем их
                 if out.len() >= 64 {
                     break;
                 }
@@ -923,7 +2046,7 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
             }
         }
 
-        // 3. GIF (`GIF87a` / `GIF89a` — по префиксу длины или структурному разбору блоков до `0x3B`)
+        // 3. GIF (`GIF87a` / `GIF89a`)
         if pos + 32 <= buf.len()
             && (&buf[pos..pos + 6] == b"GIF89a" || &buf[pos..pos + 6] == b"GIF87a")
         {
@@ -961,7 +2084,6 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
             && (0xC0..=0xFE).contains(&buf[pos + 3])
             && !(0xD0..=0xD9).contains(&buf[pos + 3])
         {
-            // (а) Мгновенная O(1) проверка префикса длины QByteArray / чанка (u32 BE / u32 LE / u64 LE)
             let mut fast_prefixed_end: Option<(usize, usize)> = None;
             for cand in try_prefixed_length_candidates(buf, pos).into_iter().flatten() {
                 let tail_from = (pos + cand).saturating_sub(16).max(pos + 4);
@@ -993,7 +2115,6 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
                 continue;
             }
 
-            // (б) Структурный разбор сегментов и прогрессивных сканов JPEG
             if let Some(end_pos) = measure_jpeg_stream(&buf[pos..]) {
                 if let Some(info) = inspect_jpeg_stream(&buf[pos..pos + end_pos]) {
                     if info.width >= 8 && info.height >= 8 && info.has_sos && info.has_eoi {
@@ -1109,9 +2230,8 @@ fn measure_gif_stream(slice: &[u8]) -> Option<usize> {
 
     while p < slice.len() {
         match slice[p] {
-            0x3B => return Some(p + 1), // GIF Trailer
+            0x3B => return Some(p + 1),
             0x21 => {
-                // Extension introducer
                 if p + 2 >= slice.len() {
                     return None;
                 }
@@ -1119,7 +2239,6 @@ fn measure_gif_stream(slice: &[u8]) -> Option<usize> {
                 skip_sub_blocks(slice, &mut p)?;
             }
             0x2C => {
-                // Image Descriptor
                 if p + 10 > slice.len() {
                     return None;
                 }
@@ -1132,7 +2251,7 @@ fn measure_gif_stream(slice: &[u8]) -> Option<usize> {
                 if p >= slice.len() {
                     return None;
                 }
-                p += 1; // LZW minimum code size
+                p += 1;
                 skip_sub_blocks(slice, &mut p)?;
             }
             _ => return None,
@@ -1142,8 +2261,10 @@ fn measure_gif_stream(slice: &[u8]) -> Option<usize> {
 }
 
 fn measure_jpeg_stream(slice: &[u8]) -> Option<usize> {
+    if slice.len() < 16 || slice[0] != 0xFF || slice[1] != 0xD8 {
+        return None;
+    }
     let mut p = 2usize;
-    let mut saw_sof = false;
     let mut saw_sos = false;
 
     while p + 2 <= slice.len() {
@@ -1160,16 +2281,13 @@ fn measure_jpeg_stream(slice: &[u8]) -> Option<usize> {
         p += 1;
 
         if marker == 0xD9 {
-            return if saw_sof && saw_sos { Some(p) } else { None };
+            return if saw_sos { Some(p) } else { None };
         }
-        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 || marker == 0xD8 {
+        if marker == 0x00 || marker == 0xD8 {
+            return None;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             continue;
-        }
-        if matches!(
-            marker,
-            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
-        ) {
-            saw_sof = true;
         }
         if p + 2 > slice.len() {
             return None;
@@ -1180,63 +2298,80 @@ fn measure_jpeg_stream(slice: &[u8]) -> Option<usize> {
         }
         p += seg_len;
 
-        // После заголовка SOS (0xDA) идут энтропийно-сжатые байты текущего скана
         if marker == 0xDA {
             saw_sos = true;
             while p + 1 < slice.len() {
-                if slice[p] == 0xFF {
-                    let mut look = p + 1;
-                    while look < slice.len() && slice[look] == 0xFF {
-                        look += 1;
-                    }
-                    if look >= slice.len() {
-                        return None;
-                    }
-                    let m2 = slice[look];
-                    if m2 == 0x00 || (0xD0..=0xD7).contains(&m2) {
-                        p = look + 1;
-                        continue;
-                    }
-                    if m2 == 0xD9 {
-                        return if saw_sof { Some(look + 1) } else { None };
-                    }
-                    // Следующий структурный сегмент (например, DHT / SOS следующего прогрессивного скана)
-                    p = look - 1;
-                    break;
+                if slice[p] != 0xFF {
+                    p += 1;
+                    continue;
                 }
-                p += 1;
+                let mut m_pos = p + 1;
+                while m_pos < slice.len() && slice[m_pos] == 0xFF {
+                    m_pos += 1;
+                }
+                if m_pos >= slice.len() {
+                    return None;
+                }
+                let next_m = slice[m_pos];
+                if next_m == 0x00 || (0xD0..=0xD7).contains(&next_m) {
+                    p = m_pos + 1;
+                    continue;
+                }
+                p = m_pos - 1;
+                break;
             }
         }
     }
     None
 }
 
-/// Извлекает мировые координаты `(dx, dy)` из матриц `QTransform` (`6 × f64 BE`) в файлах PureRef `1.10 / 1.11`,
-/// сканируя ТОЛЬКО промежутки метаданных вне байтовых диапазонов изображений!
 fn try_extract_qdatastream_positions_outside_blobs(
     raw: &[u8],
-    excluded_ranges: &[(usize, usize)],
+    excluded_blobs: &[(usize, usize)],
     expected_count: usize,
 ) -> Option<Vec<Vec2>> {
-    if expected_count == 0 || raw.len() < 64 {
+    if expected_count < 2 {
         return None;
     }
 
-    let gaps = invert_ranges(raw.len(), excluded_ranges);
+    let gaps = invert_ranges(raw.len(), excluded_blobs);
     let mut candidates = Vec::new();
+
     for (g_start, g_end) in gaps {
-        if g_end.saturating_sub(g_start) < 48 {
+        if g_end.saturating_sub(g_start) < 72 {
             continue;
         }
-        let slice = &raw[g_start..g_end];
+        let seg = &raw[g_start..g_end];
         let mut i = 0usize;
-        while i + 48 <= slice.len() {
-            let m11 = f64::from_be_bytes(slice[i..i + 8].try_into().ok()?);
-            let m12 = f64::from_be_bytes(slice[i + 8..i + 16].try_into().ok()?);
-            let m21 = f64::from_be_bytes(slice[i + 16..i + 24].try_into().ok()?);
-            let m22 = f64::from_be_bytes(slice[i + 24..i + 32].try_into().ok()?);
-            let dx = f64::from_be_bytes(slice[i + 32..i + 40].try_into().ok()?);
-            let dy = f64::from_be_bytes(slice[i + 40..i + 48].try_into().ok()?);
+        while i + 72 <= seg.len() {
+            let m33_bits = u64::from_be_bytes([
+                seg[i + 64],
+                seg[i + 65],
+                seg[i + 66],
+                seg[i + 67],
+                seg[i + 68],
+                seg[i + 69],
+                seg[i + 70],
+                seg[i + 71],
+            ]);
+            if m33_bits != 0x3FF0_0000_0000_0000 {
+                i += 1;
+                continue;
+            }
+
+            let m13_bits = u64::from_be_bytes(seg[i + 16..i + 24].try_into().unwrap_or([1; 8]));
+            let m23_bits = u64::from_be_bytes(seg[i + 40..i + 48].try_into().unwrap_or([1; 8]));
+            if m13_bits != 0 || m23_bits != 0 {
+                i += 1;
+                continue;
+            }
+
+            let m11 = f64::from_be_bytes(seg[i..i + 8].try_into().unwrap_or([0; 8]));
+            let m12 = f64::from_be_bytes(seg[i + 8..i + 16].try_into().unwrap_or([0; 8]));
+            let m21 = f64::from_be_bytes(seg[i + 24..i + 32].try_into().unwrap_or([0; 8]));
+            let m22 = f64::from_be_bytes(seg[i + 32..i + 40].try_into().unwrap_or([0; 8]));
+            let dx = f64::from_be_bytes(seg[i + 48..i + 56].try_into().unwrap_or([0; 8]));
+            let dy = f64::from_be_bytes(seg[i + 56..i + 64].try_into().unwrap_or([0; 8]));
 
             let valid_rot_scale = m11.is_finite()
                 && m12.is_finite()
@@ -1333,6 +2468,7 @@ mod tests {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
     use image::codecs::jpeg::JpegEncoder;
+    use rusqlite::params;
     use std::io::Write;
 
     fn make_noisy_jpeg(w: u32, h: u32, seed: u32) -> Vec<u8> {
@@ -1356,6 +2492,20 @@ mod tests {
             .write_image(&rgba, w, h, ColorType::Rgba8.into())
             .unwrap();
         png
+    }
+
+    fn encode_qt_latin1_utf8(raw_bytes: &[u8]) -> String {
+        raw_bytes.iter().map(|&b| b as char).collect()
+    }
+
+    fn make_qvariant_qtransform_latin1(m11: f64, m22: f64, dx: f64, dy: f64) -> String {
+        let mut b = Vec::with_capacity(77);
+        b.extend_from_slice(&0x50u32.to_be_bytes());
+        b.push(0);
+        for v in [m11, 0.0, 0.0, 0.0, m22, 0.0, dx, dy, 1.0] {
+            b.extend_from_slice(&v.to_be_bytes());
+        }
+        encode_qt_latin1_utf8(&b)
     }
 
     #[test]
@@ -1397,17 +2547,149 @@ mod tests {
     }
 
     #[test]
-    fn test_pur_v2_carver_extracts_embedded_png_and_qbytearray_jpeg_skipping_inner_exif_thumb() {
-        let mut fake_pur = b"PureRef 2.1\0\x00\x00\x01\x02scene_header".to_vec();
+    fn test_pureref2_swapped_sqlite_header_reconstructs_exact_layout_without_thumbnail_or_deleted_ghosts() {
+        // Собираем реальную многостраничную базу SQLite 3 PureRef 2.1 с 256x256 коллажем,
+        // удалённым кадром в freelist и двумя крупными многостраничными JPEG (> 64 КБ, ~18 overflow-страниц по 4 КБ каждый)
+        let db_file = std::env::temp_dir().join("refloupe_pur21_raw_db.sqlite");
+        let pur_file = std::env::temp_dir().join("refloupe_pur21_swapped.pur");
+        let _ = std::fs::remove_file(&db_file);
+        let _ = std::fs::remove_file(&pur_file);
 
-        // 1. Встроенный PNG
-        let png_a = make_small_png(16, 16, 140);
-        fake_pur.extend_from_slice(b"pad_offset_to_skip_header_thumb_heuristic");
-        fake_pur.resize(4200, 0);
+        let thumb_collage_256 = make_noisy_jpeg(256, 256, 99);
+        let live_jpg_1 = make_noisy_jpeg(360, 240, 101);
+        let live_jpg_2 = make_noisy_jpeg(240, 360, 202);
+        let deleted_ghost_jpg = make_noisy_jpeg(320, 320, 303);
+        assert!(live_jpg_1.len() > 60_000);
+        assert!(live_jpg_2.len() > 60_000);
+
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 4096;
+                 CREATE TABLE metadata (id INTEGER PRIMARY KEY, application_version TEXT, thumbnail BLOB);
+                 CREATE TABLE images (id INTEGER PRIMARY KEY, source_type INTEGER, origin TEXT, source TEXT, format TEXT, checksum TEXT, data BLOB, width INTEGER, height INTEGER);
+                 CREATE TABLE items (parent INTEGER, id INTEGER PRIMARY KEY, name TEXT, transform BLOB, z REAL);
+                 CREATE TABLE items_images (image INTEGER, id INTEGER PRIMARY KEY, image_transform BLOB, image_bounds BLOB);",
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO metadata (id, application_version, thumbnail) VALUES (0, '2.1.6', ?1)",
+                params![thumb_collage_256],
+            )
+            .unwrap();
+
+            // Вставляем кадр, который затем удалим (его страницы останутся в SQLite freelist!)
+            conn.execute(
+                "INSERT INTO images (id, source_type, origin, source, format, checksum, data, width, height)
+                 VALUES (50, 1, 'C:/refs/deleted_ghost.jpg', 'C:/refs/deleted_ghost.jpg', 'JPG', 'deadbeef', ?1, 320, 320)",
+                params![deleted_ghost_jpg],
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO images (id, source_type, origin, source, format, checksum, data, width, height)
+                 VALUES (0, 1, 'C:/refs/Queen (1).jpg', 'C:/refs/Queen (1).jpg', 'JPG', 'aaa', ?1, 360, 240)",
+                params![live_jpg_1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO images (id, source_type, origin, source, format, checksum, data, width, height)
+                 VALUES (1, 1, 'C:/refs/Queen (2).jpg', 'C:/refs/Queen (2).jpg', 'JPG', 'bbb', ?1, 240, 360)",
+                params![live_jpg_2],
+            )
+            .unwrap();
+
+            // Удаляем кадр #50 без VACUUM — как делает PureRef при редактировании сцены
+            conn.execute("DELETE FROM images WHERE id = 50", []).unwrap();
+
+            let t0 = make_qvariant_qtransform_latin1(1.25, 1.25, 500.0, 300.0);
+            let ti0 = make_qvariant_qtransform_latin1(1.0, 1.0, -180.0, -120.0);
+            conn.execute(
+                "INSERT INTO items (parent, id, name, transform, z) VALUES (-1, 0, 'Queen (1)', ?1, 1.0)",
+                params![t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items_images (image, id, image_transform, image_bounds) VALUES (0, 0, ?1, NULL)",
+                params![ti0],
+            )
+            .unwrap();
+
+            let t1 = make_qvariant_qtransform_latin1(1.25, 1.25, 950.0, 300.0);
+            let ti1 = make_qvariant_qtransform_latin1(1.0, 1.0, -120.0, -180.0);
+            conn.execute(
+                "INSERT INTO items (parent, id, name, transform, z) VALUES (-1, 1, 'Queen (2)', ?1, 2.0)",
+                params![t1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items_images (image, id, image_transform, image_bounds) VALUES (1, 1, ?1, NULL)",
+                params![ti1],
+            )
+            .unwrap();
+        }
+
+        let sqlite_raw = std::fs::read(&db_file).unwrap();
+        let sql_len = sqlite_raw.len();
+
+        // Формируем бинарный заголовок PureRef 2.1 с UTF-16BE "2.1", u64_be(sql_len) и 256x256 коллажем
+        let mut pur_hdr = Vec::new();
+        pur_hdr.extend_from_slice(&6u32.to_be_bytes());
+        pur_hdr.extend_from_slice(&[0x00, b'2', 0x00, b'.', 0x00, b'1']);
+        pur_hdr.extend_from_slice(&0u32.to_be_bytes());
+        pur_hdr.extend_from_slice(&(sql_len as u64).to_be_bytes());
+        pur_hdr.extend_from_slice(&10u32.to_be_bytes());
+        pur_hdr.extend_from_slice(&[0x00, b'2', 0x00, b'.', 0x00, b'1', 0x00, b'.', 0x00, b'6']);
+        pur_hdr.extend_from_slice(&(thumb_collage_256.len() as u32).to_be_bytes());
+        pur_hdr.extend_from_slice(&thumb_collage_256);
+
+        let hdr_len = pur_hdr.len();
+        assert!(hdr_len < sql_len);
+
+        // Меняем местами `[0..hdr_len]` базы SQLite и заголовок PureRef 2.1 (перенося начало SQLite в хвост `.pur`)
+        let mut swapped_pur = Vec::with_capacity(sql_len + hdr_len);
+        swapped_pur.extend_from_slice(&pur_hdr);
+        swapped_pur.extend_from_slice(&sqlite_raw[hdr_len..sql_len]);
+        swapped_pur.extend_from_slice(&sqlite_raw[..hdr_len]);
+        std::fs::write(&pur_file, &swapped_pur).unwrap();
+
+        // 1. Потоковый карвер возвращает ровно 2 живых JPEG побайтово без коллажа 256x256 и без призрака #50!
+        let carved = carve_embedded_images_from_pur(&swapped_pur);
+        assert_eq!(carved.len(), 2);
+        assert_eq!(carved[0].1, live_jpg_1);
+        assert_eq!(carved[1].1, live_jpg_2);
+
+        // 2. Загрузчик сцены восстанавливает имена файлов, точные размеры (360*1.25 = 450, 240*1.25 = 300) и позиции!
+        let scene = load_pur_scene_with_progress_blocking(&pur_file, None).unwrap();
+        assert_eq!(scene.items.len(), 2);
+        assert_eq!(scene.items[0].source.display_name(), "Queen (1).jpg");
+        assert_eq!(scene.items[1].source.display_name(), "Queen (2).jpg");
+        assert_eq!(scene.items[0].original_dims, (360, 240));
+        assert_eq!(scene.items[1].original_dims, (240, 360));
+        assert!((scene.items[0].size.x - 450.0).abs() < 0.5);
+        assert!((scene.items[0].size.y - 300.0).abs() < 0.5);
+        assert!((scene.items[0].center().x - 500.0).abs() < 0.5);
+        assert!((scene.items[0].center().y - 300.0).abs() < 0.5);
+
+        let _ = std::fs::remove_file(&db_file);
+        let _ = std::fs::remove_file(&pur_file);
+    }
+
+    #[test]
+    fn test_pur_v1_and_v2_carver_drops_256x256_header_collage_and_skips_inner_exif_thumb() {
+        // Проверяем отсечение квадратного 256x256 коллажа даже для заголовка PureRef 1.x!
+        let collage_256 = make_noisy_jpeg(256, 256, 5);
+        let mut fake_pur = vec![0x00, 0x0B, 0x00, 0x00];
+        fake_pur.extend_from_slice(&(collage_256.len() as u32).to_be_bytes());
+        fake_pur.extend_from_slice(&collage_256);
+
+        let png_a = make_small_png(40, 24, 140);
+        fake_pur.extend_from_slice(b"\x00\x00scene_item_1\x00\x00");
         fake_pur.extend_from_slice(&(png_a.len() as u32).to_be_bytes());
         fake_pur.extend_from_slice(&png_a);
 
-        // 2. Встроенный JPEG с внутренним EXIF-миниатюрным JPEG внутри сегмента APP1 (FF E1)
+        // Встроенный JPEG с внутренним EXIF-миниатюрным JPEG внутри сегмента APP1 (FF E1)
         let rgb_thumb = vec![90u8; 16 * 16 * 3];
         let mut thumb_jpg = Vec::new();
         JpegEncoder::new_with_quality(&mut thumb_jpg, 75)
@@ -1420,7 +2702,6 @@ mod tests {
             .write_image(&rgb_main, 48, 64, ColorType::Rgb8.into())
             .unwrap();
 
-        // Вшиваем APP1 с миниатюрой сразу после SOI главного JPEG
         let mut main_with_exif_thumb = Vec::new();
         main_with_exif_thumb.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
         let app1_len = (2 + 6 + thumb_jpg.len()) as u16;
@@ -1443,7 +2724,6 @@ mod tests {
 
     #[test]
     fn test_pur_zlib_stored_blocks_do_not_corrupt_large_jpegs_and_drop_header_collage() {
-        // Генерируем 2 несжимаемых JPEG крупнее 65535 байт, чтобы zlib вставил stored-блоки `00 FF FF 00 00`
         let jpg1 = make_noisy_jpeg(320, 320, 11);
         let jpg2 = make_noisy_jpeg(320, 320, 29);
         assert!(jpg1.len() > 70_000);
@@ -1461,7 +2741,6 @@ mod tests {
         enc.write_all(&inner_scene).unwrap();
         let compressed = enc.finish().unwrap();
 
-        // Собираем .pur: заголовочный коллаж-превью + qCompress (u32 BE size + zlib stream)
         let header_collage = make_small_png(32, 32, 77);
         let mut fake_pur = vec![0x00, 0x0B, 0x00, 0x00];
         fake_pur.extend_from_slice(&(header_collage.len() as u32).to_be_bytes());
@@ -1470,7 +2749,6 @@ mod tests {
         fake_pur.extend_from_slice(&compressed);
 
         let carved = carve_embedded_images_with_ranges(&fake_pur);
-        // Заголовочный коллаж отброшен; оба больших JPEG извлечены побайтово чисто без `00 FF FF 00 00`!
         assert_eq!(carved.len(), 2);
         assert_eq!(carved[0].data, jpg1);
         assert_eq!(carved[1].data, jpg2);

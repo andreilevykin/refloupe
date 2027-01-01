@@ -9,7 +9,8 @@ use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::image::Handle;
 use iced::widget::{
-    button, column, container, horizontal_space, mouse_area, opaque, row, stack, text, Space,
+    button, column, container, horizontal_space, mouse_area, opaque, row, stack, text, tooltip,
+    Space,
 };
 use iced::window;
 use iced::{
@@ -85,9 +86,9 @@ use crate::ui::side_drawer::{
     view_side_drawer, DrawerAction, DrawerPanelState, InspectedMediaInfo,
 };
 use crate::ui::theme::{
-    accent_badge_container, dock_button, floating_pill_container, menu_item_button,
-    progress_fill_container, progress_track_container, refloupe_theme_for, top_bar_container,
-    workspace_container,
+    accent_badge_container, dock_button, floating_pill_container, hotkey_tooltip,
+    menu_item_button, progress_fill_container, progress_track_container, refloupe_theme_for,
+    top_bar_container, workspace_container,
 };
 use crate::viewer::animation::AnimationPlayer;
 use crate::viewer::gpu_quad::{GpuImageQuad, ViewerQuadEvent};
@@ -155,7 +156,6 @@ pub enum Message {
     AnnotationBar(AnnotationBarAction),
 
     // Экспорт: склейка 1:1 и пакетное приведение фото к 1 формату в папку (Этап 7)
-    OpenExportModal,
     OpenExportModalTab(ExportModalTab),
     ExportModal(ExportModalAction),
     ExportSavePathPicked(Option<PathBuf>),
@@ -219,8 +219,6 @@ pub enum Message {
     CloseMenu,
     ToggleSideDrawer,
     ToggleFullscreen,
-    ToggleFrameless,
-    DragWindow,
     SetSlideshowInterval(u64),
     ToggleSlideshowShuffle,
     OpenSettingsModal(SettingsTab),
@@ -228,8 +226,6 @@ pub enum Message {
     FileAssocFinished(Result<String, String>),
     UpdateCheckFinished(Result<UpdateCheckStatus, String>),
     UpdateInstallFinished(Result<String, String>),
-    CanvasDeduplicateExisting,
-    MinimizeWindow,
     WindowCloseRequested,
     ConfirmClose(ConfirmCloseAction),
 
@@ -319,7 +315,6 @@ pub struct RefLoupeApp {
     pending_unsaved_action: Option<PendingUnsavedAction>,
     current_modifiers: Modifiers,
     is_fullscreen: bool,
-    is_frameless: bool,
 }
 
 impl RefLoupeApp {
@@ -384,7 +379,6 @@ impl RefLoupeApp {
             pending_unsaved_action: None,
             current_modifiers: Modifiers::empty(),
             is_fullscreen: false,
-            is_frameless: false,
         };
 
         let startup_task = if let Some(target) = initial_target {
@@ -904,21 +898,23 @@ impl RefLoupeApp {
                 } = quad_event
                 {
                     self.menu_open = false;
+                    let top_off = self.top_bar_offset_px();
                     self.window_size = Size::new(
                         viewport_size.x.max(320.0),
-                        (viewport_size.y + 40.0).max(240.0),
+                        (viewport_size.y + top_off).max(240.0),
                     );
                     let is_fit = self.viewport.mode == crate::viewer::viewport::ZoomMode::FitToWindow;
                     let is_actual = self.viewport.mode == crate::viewer::viewport::ZoomMode::Manual
                         && self.viewport.zoom_percent() == 100;
                     self.context_menu = Some(ContextMenuState {
-                        screen_pos: Vec2::new(cursor_local.x, cursor_local.y + 40.0),
+                        screen_pos: Vec2::new(cursor_local.x, cursor_local.y + top_off),
                         target: ContextMenuTarget::ViewerImage {
                             has_media: self.active_media.is_some(),
                             is_fit,
                             is_actual,
                             slideshow_active: self.slideshow.active,
                         },
+                        is_fullscreen: self.is_fullscreen,
                     });
                     return Task::none();
                 }
@@ -972,14 +968,16 @@ impl RefLoupeApp {
                 } = ev
                 {
                     self.menu_open = false;
+                    let top_off = self.top_bar_offset_px();
                     self.window_size = Size::new(
                         viewport_size.x.max(320.0),
-                        (viewport_size.y + 40.0).max(240.0),
+                        (viewport_size.y + top_off).max(240.0),
                     );
                     let target = self.canvas_workspace.prepare_context_menu_target(world_pt);
                     self.context_menu = Some(ContextMenuState {
-                        screen_pos: Vec2::new(screen_pos.x, screen_pos.y + 40.0),
+                        screen_pos: Vec2::new(screen_pos.x, screen_pos.y + top_off),
                         target,
+                        is_fullscreen: self.is_fullscreen,
                     });
                     return self.maybe_refresh_drawer_metadata();
                 }
@@ -1266,12 +1264,9 @@ impl RefLoupeApp {
                     ContextMenuAction::ViewerToggleSlideshow => {
                         self.toggle_slideshow_with_feedback()
                     }
+                    ContextMenuAction::ToggleFullscreen => self.update(Message::ToggleFullscreen),
                 }
             },
-
-            Message::OpenExportModal => {
-                self.open_export_modal_on_tab(ExportModalTab::StitchSingleFile)
-            }
 
             Message::OpenExportModalTab(tab) => self.open_export_modal_on_tab(tab),
 
@@ -2272,27 +2267,24 @@ impl RefLoupeApp {
 
             Message::ToggleFullscreen => {
                 self.menu_open = false;
+                self.context_menu = None;
                 self.is_fullscreen = !self.is_fullscreen;
+                if self.is_fullscreen {
+                    self.drawer_open = false;
+                }
+                let vp_h = (self.window_size.height - self.top_bar_offset_px()).max(1.0);
+                let vp = Vec2::new(self.window_size.width, vp_h);
+                self.canvas_workspace.camera.sync_viewport_size(vp);
+                if let Some(media) = &self.active_media {
+                    let (w, h) = media.content.dimensions();
+                    self.viewport.sync_bounds(vp, Vec2::new(w as f32, h as f32));
+                }
                 let target_mode = if self.is_fullscreen {
                     window::Mode::Fullscreen
                 } else {
                     window::Mode::Windowed
                 };
                 window::get_latest().and_then(move |id| window::change_mode(id, target_mode))
-            }
-
-            Message::ToggleFrameless => {
-                self.menu_open = false;
-                self.is_frameless = !self.is_frameless;
-                window::get_latest().and_then(window::toggle_decorations)
-            }
-
-            Message::DragWindow => {
-                if self.is_frameless && !self.is_fullscreen {
-                    window::get_latest().and_then(window::drag)
-                } else {
-                    Task::none()
-                }
             }
 
             Message::SetSlideshowInterval(secs) => {
@@ -2310,7 +2302,7 @@ impl RefLoupeApp {
             Message::WindowResized(size) => {
                 self.window_size = size;
                 self.context_menu = None;
-                let vp_h = (size.height - 40.0).max(1.0);
+                let vp_h = (size.height - self.top_bar_offset_px()).max(1.0);
                 self.canvas_workspace
                     .camera
                     .sync_viewport_size(Vec2::new(size.width, vp_h));
@@ -2323,16 +2315,6 @@ impl RefLoupeApp {
                     return self.schedule_canvas_lod_upgrades();
                 }
                 Task::none()
-            }
-
-            Message::CanvasDeduplicateExisting => {
-                self.menu_open = false;
-                self.canvas_workspace.deduplicate_existing_items();
-                Task::none()
-            }
-
-            Message::MinimizeWindow => {
-                window::get_latest().and_then(|id| window::minimize(id, true))
             }
 
             Message::OpenSettingsModal(tab) => {
@@ -2636,9 +2618,16 @@ impl RefLoupeApp {
         }
     }
 
+    fn top_bar_offset_px(&self) -> f32 {
+        if self.is_fullscreen {
+            0.0
+        } else {
+            40.0
+        }
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let is_light = self.is_light_mode();
-        let top_bar = self.view_top_bar(is_light);
 
         let main_area: Element<'_, Message> = match self.mode {
             WorkspaceMode::Viewer => self.view_viewer_body(),
@@ -2651,76 +2640,82 @@ impl RefLoupeApp {
             ),
         };
 
-        // Рабочая зона начинается ниже шапки (40 px), а сама шапка выводится отдельным верхним слоем Stack,
-        // чтобы GPU-текстуры фотографий из нижнего слоя никогда не перекрывали фон и текст Top Bar.
+        // В обычном окне рабочая зона начинается ниже шапки (40 px), а в чистом полном экране (F11)
+        // занимает весь монитор (0 px) со скрытием всех панелей управления.
         let base_layout = container(main_area)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
-                top: 40.0,
+                top: self.top_bar_offset_px(),
                 right: 0.0,
                 bottom: 0.0,
                 left: 0.0,
             });
 
-        let top_bar_overlay = container(opaque(top_bar))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_y(Vertical::Top);
+        let mut layers: Vec<Element<'_, Message>> = vec![base_layout.into()];
 
-        let mut bottom_cluster = column![].spacing(8).align_x(Alignment::Center);
+        if !self.is_fullscreen {
+            let top_bar = self.view_top_bar(is_light);
+            let top_bar_overlay = container(opaque(top_bar))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Vertical::Top);
 
-        if self.mode == WorkspaceMode::Viewer {
-            if let Some(player) = &self.anim_player {
-                bottom_cluster = bottom_cluster.push(opaque(view_animation_bar(
-                    player,
+            let mut bottom_cluster = column![].spacing(8).align_x(Alignment::Center);
+
+            if self.mode == WorkspaceMode::Viewer {
+                if let Some(player) = &self.anim_player {
+                    bottom_cluster = bottom_cluster.push(opaque(view_animation_bar(
+                        player,
+                        is_light,
+                        Message::AnimBar,
+                    )));
+                }
+            } else if self.canvas_workspace.annotations_panel_open {
+                bottom_cluster = bottom_cluster.push(opaque(view_annotation_toolbar(
+                    self.canvas_workspace.active_tool,
+                    self.canvas_workspace.active_color,
+                    self.canvas_workspace.active_thickness,
+                    self.canvas_workspace.is_hand_panning_mode(),
                     is_light,
-                    Message::AnimBar,
+                    Message::AnnotationBar,
                 )));
             }
-        } else if self.canvas_workspace.annotations_panel_open {
-            bottom_cluster = bottom_cluster.push(opaque(view_annotation_toolbar(
-                self.canvas_workspace.active_tool,
-                self.canvas_workspace.active_color,
-                self.canvas_workspace.active_thickness,
-                self.canvas_workspace.is_hand_panning_mode(),
+
+            let canvas_dock_status = CanvasDockStatus {
+                item_count: self.canvas_workspace.total_object_count(),
+                hand_pan_active: self.canvas_workspace.is_hand_panning_mode(),
+                annotations_open: self.canvas_workspace.annotations_panel_open,
+                magnetic_snap: self.canvas_workspace.magnetic_snap_enabled,
+            };
+
+            bottom_cluster = bottom_cluster.push(opaque(view_bottom_dock(
+                self.mode,
+                self.viewport.mode,
+                self.viewport.zoom_percent(),
+                self.slideshow.active,
+                self.active_media.is_some(),
+                self.is_viewer_hand_active(),
+                canvas_dock_status,
                 is_light,
-                Message::AnnotationBar,
+                Message::Dock,
             )));
+
+            let bottom_overlay = container(bottom_cluster)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Bottom)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 16.0,
+                    bottom: 18.0,
+                    left: 16.0,
+                });
+
+            layers.push(bottom_overlay.into());
+            layers.push(top_bar_overlay.into());
         }
-
-        let canvas_dock_status = CanvasDockStatus {
-            item_count: self.canvas_workspace.total_object_count(),
-            hand_pan_active: self.canvas_workspace.is_hand_panning_mode(),
-            annotations_open: self.canvas_workspace.annotations_panel_open,
-            magnetic_snap: self.canvas_workspace.magnetic_snap_enabled,
-        };
-
-        bottom_cluster = bottom_cluster.push(opaque(view_bottom_dock(
-            self.mode,
-            self.viewport.mode,
-            self.viewport.zoom_percent(),
-            self.slideshow.active,
-            self.active_media.is_some(),
-            self.is_viewer_hand_active(),
-            canvas_dock_status,
-            is_light,
-            Message::Dock,
-        )));
-
-        let bottom_overlay = container(bottom_cluster)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Bottom)
-            .padding(Padding {
-                top: 0.0,
-                right: 16.0,
-                bottom: 18.0,
-                left: 16.0,
-            });
-
-        let mut layers: Vec<Element<'_, Message>> = vec![base_layout.into(), bottom_overlay.into(), top_bar_overlay.into()];
 
         let mut active_pause_info = None;
         if let Some(ref tracker) = self.active_import_tracker {
@@ -2748,9 +2743,9 @@ impl RefLoupeApp {
             .align_x(Horizontal::Right)
             .align_y(Vertical::Top)
             .padding(Padding {
-                top: 48.0,
+                top: if self.is_fullscreen { 12.0 } else { 48.0 },
                 right: 12.0,
-                bottom: 84.0,
+                bottom: if self.is_fullscreen { 12.0 } else { 84.0 },
                 left: 0.0,
             });
             layers.push(drawer.into());
@@ -3870,7 +3865,6 @@ impl RefLoupeApp {
                         };
                     }
                     'v' => return self.update(Message::PasteFromClipboard),
-                    'b' => return self.update(Message::ToggleFrameless),
                     ',' => {
                         return self
                             .update(Message::OpenSettingsModal(SettingsTab::Preferences));
@@ -3996,6 +3990,8 @@ impl RefLoupeApp {
                     self.viewer_hand_pan = false;
                 } else if self.slideshow.active {
                     self.slideshow.stop();
+                } else if self.is_fullscreen && self.drawer_open {
+                    self.drawer_open = false;
                 } else if self.is_fullscreen {
                     return self.update(Message::ToggleFullscreen);
                 } else if self.mode != WorkspaceMode::Viewer {
@@ -4148,10 +4144,19 @@ impl RefLoupeApp {
         } else {
             IconTone::AdaptivePrimary
         };
-        let menu_btn = button(icon_only(UiIcon::Menu, 16, menu_tone, is_light))
-            .padding([6, 9])
-            .style(dock_button(self.menu_open))
-            .on_press(Message::ToggleMenu);
+        let menu_tip = if self.menu_open {
+            "Закрыть меню (Esc)"
+        } else {
+            "Главное меню (F1 — справка по клавишам)"
+        };
+        let menu_btn = hotkey_tooltip(
+            button(icon_only(UiIcon::Menu, 16, menu_tone, is_light))
+                .padding([6, 9])
+                .style(dock_button(self.menu_open))
+                .on_press(Message::ToggleMenu),
+            menu_tip,
+            tooltip::Position::Bottom,
+        );
 
         let center_info: Element<'_, Message> = if self.mode == WorkspaceMode::Viewer {
             if let Some(media) = &self.active_media {
@@ -4248,12 +4253,9 @@ impl RefLoupeApp {
             info_row.into()
         };
 
-        let drag_zone = mouse_area(
-            container(center_info)
-                .width(Length::Fill)
-                .align_x(Horizontal::Center),
-        )
-        .on_press(Message::DragWindow);
+        let drag_zone = container(center_info)
+            .width(Length::Fill)
+            .align_x(Horizontal::Center);
 
         let mut right_controls = row![].spacing(4).align_y(Alignment::Center);
 
@@ -4270,7 +4272,11 @@ impl RefLoupeApp {
             if can_undo {
                 undo_btn = undo_btn.on_press(Message::CanvasUndo);
             }
-            right_controls = right_controls.push(undo_btn);
+            right_controls = right_controls.push(hotkey_tooltip(
+                undo_btn,
+                "Отменить действие (Ctrl+Z)",
+                tooltip::Position::Bottom,
+            ));
 
             let can_redo = self.canvas_workspace.history.can_redo();
             let redo_tone = if can_redo {
@@ -4284,7 +4290,11 @@ impl RefLoupeApp {
             if can_redo {
                 redo_btn = redo_btn.on_press(Message::CanvasRedo);
             }
-            right_controls = right_controls.push(redo_btn);
+            right_controls = right_controls.push(hotkey_tooltip(
+                redo_btn,
+                "Повторить действие (Ctrl+Y)",
+                tooltip::Position::Bottom,
+            ));
         }
 
         let drawer_tone = if self.drawer_open {
@@ -4292,45 +4302,23 @@ impl RefLoupeApp {
         } else {
             IconTone::AdaptivePrimary
         };
-        let drawer_btn = button(icon_with_text(
-            UiIcon::Sliders,
-            "Метаданные",
-            13,
-            12,
-            drawer_tone,
-            is_light,
-        ))
-        .padding([5, 10])
-        .style(dock_button(self.drawer_open))
-        .on_press(Message::ToggleSideDrawer);
+        let drawer_btn = hotkey_tooltip(
+            button(icon_with_text(
+                UiIcon::Sliders,
+                "Метаданные",
+                13,
+                12,
+                drawer_tone,
+                is_light,
+            ))
+            .padding([5, 10])
+            .style(dock_button(self.drawer_open))
+            .on_press(Message::ToggleSideDrawer),
+            "Файл и метаданные EXIF / XMP (I)",
+            tooltip::Position::Bottom,
+        );
 
         right_controls = right_controls.push(drawer_btn);
-
-        if self.is_frameless && !self.is_fullscreen {
-            right_controls = right_controls
-                .push(
-                    button(icon_only(
-                        UiIcon::Minimize,
-                        14,
-                        IconTone::AdaptivePrimary,
-                        is_light,
-                    ))
-                    .padding([5, 8])
-                    .style(dock_button(false))
-                    .on_press(Message::MinimizeWindow),
-                )
-                .push(
-                    button(icon_only(
-                        UiIcon::Close,
-                        14,
-                        IconTone::AdaptivePrimary,
-                        is_light,
-                    ))
-                    .padding([5, 8])
-                    .style(dock_button(false))
-                    .on_press(Message::WindowCloseRequested),
-                );
-        }
 
         let bar_row = row![menu_btn, drag_zone, right_controls]
             .spacing(10)
@@ -4380,14 +4368,22 @@ impl RefLoupeApp {
                     .size(12)
                     .style(crate::ui::theme::muted_text),
                 row![
-                    button(text("Открыть фото / архив / .pur").size(13))
-                        .padding([8, 16])
-                        .style(dock_button(true))
-                        .on_press(Message::OpenViewerFileOrArchiveDialog),
-                    button(text("Открыть папку").size(13))
-                        .padding([8, 16])
-                        .style(dock_button(false))
-                        .on_press(Message::OpenFolderDialog),
+                    hotkey_tooltip(
+                        button(text("Открыть фото / архив / .pur").size(13))
+                            .padding([8, 16])
+                            .style(dock_button(true))
+                            .on_press(Message::OpenViewerFileOrArchiveDialog),
+                        "Открыть файл, архив или сцену (Ctrl+O)",
+                        tooltip::Position::Bottom,
+                    ),
+                    hotkey_tooltip(
+                        button(text("Открыть папку").size(13))
+                            .padding([8, 16])
+                            .style(dock_button(false))
+                            .on_press(Message::OpenFolderDialog),
+                        "Загрузить папку с подпапками",
+                        tooltip::Position::Bottom,
+                    ),
                 ]
                 .spacing(10),
             ]
@@ -4513,13 +4509,6 @@ impl RefLoupeApp {
                     .on_press(Message::QuickCopyStitchToClipboard),
             )
             .push(
-                button(menu_check_row(self.is_frameless, "Без рамки (Ctrl+B)"))
-                    .width(Length::Fill)
-                    .padding([7, 10])
-                    .style(menu_item_button)
-                    .on_press(Message::ToggleFrameless),
-            )
-            .push(
                 button(menu_check_row(self.is_fullscreen, "Полный экран (F11)"))
                     .width(Length::Fill)
                     .padding([7, 10])
@@ -4541,20 +4530,6 @@ impl RefLoupeApp {
                 .on_press(Message::ToggleSlideshowShuffle),
             )
             .push(container(interval_row).padding([4, 10]))
-            .push(
-                button(text("Убрать дубликаты").size(13))
-                    .width(Length::Fill)
-                    .padding([7, 10])
-                    .style(menu_item_button)
-                    .on_press(Message::CanvasDeduplicateExisting),
-            )
-            .push(
-                button(text("Очистить холст").size(13))
-                    .width(Length::Fill)
-                    .padding([7, 10])
-                    .style(menu_item_button)
-                    .on_press(Message::RequestClearCanvas),
-            )
             .push(
                 button(text("Настройки (Ctrl+,)").size(13))
                     .width(Length::Fill)

@@ -47,6 +47,7 @@ pub enum ContextMenuTarget {
 pub struct ContextMenuState {
     pub screen_pos: Vec2,
     pub target: ContextMenuTarget,
+    pub is_fullscreen: bool,
 }
 
 /// Команды контекстного меню по ПКМ (для Холста, объектов и Просмотра).
@@ -83,6 +84,8 @@ pub enum ContextMenuAction {
     ViewerFitToWindow,
     ViewerActualPixels,
     ViewerToggleSlideshow,
+    // Общее окно
+    ToggleFullscreen,
 }
 
 /// Вычисляет безопасный левый верхний угол меню так, чтобы оно не уходило за правый/нижний край окна
@@ -93,8 +96,19 @@ pub fn clamp_context_menu_origin(
     menu_h: f32,
     window_size: Size,
 ) -> (f32, f32) {
+    clamp_context_menu_origin_with_top(anchor, menu_w, menu_h, window_size, TOP_BAR_SAFE_Y)
+}
+
+pub fn clamp_context_menu_origin_with_top(
+    anchor: Vec2,
+    menu_w: f32,
+    menu_h: f32,
+    window_size: Size,
+    min_top_y: f32,
+) -> (f32, f32) {
+    let safe_top = min_top_y.max(EDGE_MARGIN_PX);
     let max_x = (window_size.width - menu_w - EDGE_MARGIN_PX).max(EDGE_MARGIN_PX);
-    let max_y = (window_size.height - menu_h - EDGE_MARGIN_PX).max(TOP_BAR_SAFE_Y);
+    let max_y = (window_size.height - menu_h - EDGE_MARGIN_PX).max(safe_top);
 
     let mut x = anchor.x;
     if x + menu_w + EDGE_MARGIN_PX > window_size.width {
@@ -107,7 +121,7 @@ pub fn clamp_context_menu_origin(
 
     (
         x.clamp(EDGE_MARGIN_PX, max_x),
-        y.clamp(TOP_BAR_SAFE_Y, max_y),
+        y.clamp(safe_top, max_y),
     )
 }
 
@@ -222,8 +236,9 @@ fn arrange_compact_block<'a, Message: Clone + 'a>(
     .into()
 }
 
-fn estimate_menu_height(target: &ContextMenuTarget) -> f32 {
-    match target {
+fn estimate_menu_height(target: &ContextMenuTarget, is_fullscreen: bool) -> f32 {
+    let extra_fs = if is_fullscreen { 36.0 } else { 0.0 };
+    let base = match target {
         ContextMenuTarget::CanvasImage {
             selected_photos,
             has_transforms,
@@ -261,7 +276,8 @@ fn estimate_menu_height(target: &ContextMenuTarget) -> f32 {
                 110.0
             }
         }
-    }
+    };
+    base + extra_fs
 }
 
 pub fn view_context_menu<'a, Message: Clone + 'a>(
@@ -596,8 +612,30 @@ pub fn view_context_menu<'a, Message: Clone + 'a>(
         }
     }
 
-    let est_h = estimate_menu_height(&state.target);
-    let (x, y) = clamp_context_menu_origin(state.screen_pos, MENU_WIDTH_PX, est_h, window_size);
+    if state.is_fullscreen {
+        items_col = items_col
+            .push(horizontal_divider())
+            .push(menu_icon_btn(
+                UiIcon::Frame,
+                "Выйти из полного экрана (F11)",
+                is_light,
+                false,
+                map_msg(ContextMenuAction::ToggleFullscreen),
+            ));
+    }
+
+    let est_h = estimate_menu_height(&state.target, state.is_fullscreen);
+    let (x, y) = if state.is_fullscreen {
+        clamp_context_menu_origin_with_top(
+            state.screen_pos,
+            MENU_WIDTH_PX,
+            est_h,
+            window_size,
+            EDGE_MARGIN_PX,
+        )
+    } else {
+        clamp_context_menu_origin(state.screen_pos, MENU_WIDTH_PX, est_h, window_size)
+    };
 
     let card = container(items_col)
         .width(Length::Fixed(MENU_WIDTH_PX))
@@ -645,8 +683,13 @@ mod tests {
         assert!(x2 >= EDGE_MARGIN_PX);
         assert!(y2 >= TOP_BAR_SAFE_Y);
 
-        // Клик слишком высоко — не наползает на шапку 40 px
+        // Клик слишком высоко в оконном режиме — не наползает на шапку 40 px
         let (_x3, y3) = clamp_context_menu_origin(Vec2::new(100.0, 12.0), 248.0, 180.0, win);
         assert!(y3 >= TOP_BAR_SAFE_Y);
+
+        // В чистом полном экране (F11) шапка скрыта — меню может открываться у самого верха (от 8 px)
+        let (_x4, y4) =
+            clamp_context_menu_origin_with_top(Vec2::new(100.0, 12.0), 248.0, 180.0, win, EDGE_MARGIN_PX);
+        assert!((y4 - 12.0).abs() < 1e-3);
     }
 }

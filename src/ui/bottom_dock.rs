@@ -1,8 +1,8 @@
-use iced::widget::{button, container, row, text};
+use iced::widget::{button, container, row, text, tooltip};
 use iced::{Alignment, Element, Padding};
 
 use crate::ui::icons::{icon_with_text, vertical_divider, IconTone, UiIcon};
-use crate::ui::theme::{dock_button, floating_pill_container};
+use crate::ui::theme::{dock_button, floating_pill_container, hotkey_tooltip};
 use crate::viewer::viewport::ZoomMode;
 
 /// Два основных режима приложения: Просмотр и Холст (с раскрываемой панелью Пометок внутри Холста).
@@ -68,15 +68,23 @@ pub fn view_bottom_dock<'a, Message: Clone + 'a>(
         }
     };
 
-    let mode_viewer = button(text("Просмотр").size(13))
-        .padding([6, 11])
-        .style(dock_button(active_mode == WorkspaceMode::Viewer))
-        .on_press(map_msg(DockAction::SwitchMode(WorkspaceMode::Viewer)));
+    let mode_viewer = hotkey_tooltip(
+        button(text("Просмотр").size(13))
+            .padding([6, 11])
+            .style(dock_button(active_mode == WorkspaceMode::Viewer))
+            .on_press(map_msg(DockAction::SwitchMode(WorkspaceMode::Viewer))),
+        "Режим просмотра (1 / Tab)",
+        tooltip::Position::Top,
+    );
 
-    let mode_canvas = button(text("Холст").size(13))
-        .padding([6, 11])
-        .style(dock_button(active_mode == WorkspaceMode::Canvas))
-        .on_press(map_msg(DockAction::SwitchMode(WorkspaceMode::Canvas)));
+    let mode_canvas = hotkey_tooltip(
+        button(text("Холст").size(13))
+            .padding([6, 11])
+            .style(dock_button(active_mode == WorkspaceMode::Canvas))
+            .on_press(map_msg(DockAction::SwitchMode(WorkspaceMode::Canvas))),
+        "Бесконечный холст (2 / Tab)",
+        tooltip::Position::Top,
+    );
 
     let mut content = row![mode_viewer, mode_canvas]
         .spacing(4)
@@ -88,55 +96,87 @@ pub fn view_bottom_dock<'a, Message: Clone + 'a>(
                 let is_fit = zoom_mode == ZoomMode::FitToWindow;
                 let is_1to1 = zoom_mode == ZoomMode::Manual && zoom_percent == 100;
 
-                let hand_btn = button(icon_with_text(
-                    UiIcon::Hand,
-                    "Рука",
-                    13,
-                    12,
-                    tone_for(viewer_hand_pan),
-                    is_light,
-                ))
-                .padding([6, 9])
-                .style(dock_button(viewer_hand_pan))
-                .on_press(map_msg(DockAction::ToggleHandPan));
+                let hand_btn = hotkey_tooltip(
+                    button(icon_with_text(
+                        UiIcon::Hand,
+                        "Рука",
+                        13,
+                        12,
+                        tone_for(viewer_hand_pan),
+                        is_light,
+                    ))
+                    .padding([6, 9])
+                    .style(dock_button(viewer_hand_pan))
+                    .on_press(map_msg(DockAction::ToggleHandPan)),
+                    "Режим «Рука» (H / Пробел+ЛКМ)",
+                    tooltip::Position::Top,
+                );
 
-                let fit_btn = button(text("Вписать").size(12))
-                    .padding([6, 10])
-                    .style(dock_button(is_fit))
-                    .on_press(map_msg(DockAction::FitToWindow));
+                let fit_btn = hotkey_tooltip(
+                    button(text("Вписать").size(12))
+                        .padding([6, 10])
+                        .style(dock_button(is_fit))
+                        .on_press(map_msg(DockAction::FitToWindow)),
+                    "Вписать фото в окно (F)",
+                    tooltip::Position::Top,
+                );
 
-                let actual_btn = button(text(if is_1to1 { "100%".to_string() } else { format!("{}%", zoom_percent) }).size(12))
+                let actual_btn = hotkey_tooltip(
+                    button(
+                        text(if is_1to1 {
+                            "100%".to_string()
+                        } else {
+                            format!("{}%", zoom_percent)
+                        })
+                        .size(12),
+                    )
                     .padding([6, 10])
                     .style(dock_button(is_1to1))
-                    .on_press(map_msg(DockAction::ActualPixels));
+                    .on_press(map_msg(DockAction::ActualPixels)),
+                    "Реальный размер 1:1 — 100% (Z)",
+                    tooltip::Position::Top,
+                );
 
-                let slide_btn = button(icon_with_text(
-                    if slideshow_active {
-                        UiIcon::Pause
-                    } else {
-                        UiIcon::Play
-                    },
-                    if slideshow_active { "Пауза" } else { "Шоу" },
-                    13,
-                    12,
-                    tone_for(slideshow_active),
-                    is_light,
-                ))
-                .padding([6, 10])
-                .style(dock_button(slideshow_active))
-                .on_press(map_msg(DockAction::ToggleSlideshow));
+                let slide_tip = if slideshow_active {
+                    "Остановить слайд-шоу (Пробел / Esc)"
+                } else {
+                    "Запустить слайд-шоу"
+                };
+                let slide_btn = hotkey_tooltip(
+                    button(icon_with_text(
+                        if slideshow_active {
+                            UiIcon::Pause
+                        } else {
+                            UiIcon::Play
+                        },
+                        if slideshow_active { "Пауза" } else { "Шоу" },
+                        13,
+                        12,
+                        tone_for(slideshow_active),
+                        is_light,
+                    ))
+                    .padding([6, 10])
+                    .style(dock_button(slideshow_active))
+                    .on_press(map_msg(DockAction::ToggleSlideshow)),
+                    slide_tip,
+                    tooltip::Position::Top,
+                );
 
-                let to_canvas_btn = button(icon_with_text(
-                    UiIcon::Plus,
-                    "На холст",
-                    13,
-                    12,
-                    IconTone::OnAccentWhite,
-                    is_light,
-                ))
-                .padding([6, 10])
-                .style(dock_button(true))
-                .on_press(map_msg(DockAction::StageViewerMediaToCanvas));
+                let to_canvas_btn = hotkey_tooltip(
+                    button(icon_with_text(
+                        UiIcon::Plus,
+                        "На холст",
+                        13,
+                        12,
+                        IconTone::OnAccentWhite,
+                        is_light,
+                    ))
+                    .padding([6, 10])
+                    .style(dock_button(true))
+                    .on_press(map_msg(DockAction::StageViewerMediaToCanvas)),
+                    "Отправить фото на Холст (Shift+Enter)",
+                    tooltip::Position::Top,
+                );
 
                 content = content
                     .push(vertical_divider())
@@ -149,53 +189,69 @@ pub fn view_bottom_dock<'a, Message: Clone + 'a>(
             }
         }
         WorkspaceMode::Canvas => {
-            let hand_btn = button(icon_with_text(
-                UiIcon::Hand,
-                "Рука",
-                13,
-                12,
-                tone_for(canvas_status.hand_pan_active),
-                is_light,
-            ))
-            .padding([6, 9])
-            .style(dock_button(canvas_status.hand_pan_active))
-            .on_press(map_msg(DockAction::ToggleHandPan));
+            let hand_btn = hotkey_tooltip(
+                button(icon_with_text(
+                    UiIcon::Hand,
+                    "Рука",
+                    13,
+                    12,
+                    tone_for(canvas_status.hand_pan_active),
+                    is_light,
+                ))
+                .padding([6, 9])
+                .style(dock_button(canvas_status.hand_pan_active))
+                .on_press(map_msg(DockAction::ToggleHandPan)),
+                "Режим «Рука» (H / Пробел+ЛКМ)",
+                tooltip::Position::Top,
+            );
 
-            let add_btn = button(icon_with_text(
-                UiIcon::Plus,
-                "Добавить",
-                13,
-                12,
-                IconTone::AdaptivePrimary,
-                is_light,
-            ))
-            .padding([6, 9])
-            .style(dock_button(false))
-            .on_press(map_msg(DockAction::AddFilesOrArchives));
+            let add_btn = hotkey_tooltip(
+                button(icon_with_text(
+                    UiIcon::Plus,
+                    "Добавить",
+                    13,
+                    12,
+                    IconTone::AdaptivePrimary,
+                    is_light,
+                ))
+                .padding([6, 9])
+                .style(dock_button(false))
+                .on_press(map_msg(DockAction::AddFilesOrArchives)),
+                "Добавить файлы или архив (Ctrl+O)",
+                tooltip::Position::Top,
+            );
 
-            let notes_btn = button(icon_with_text(
-                UiIcon::Pen,
-                "Пометки",
-                13,
-                12,
-                tone_for(canvas_status.annotations_open),
-                is_light,
-            ))
-            .padding([6, 9])
-            .style(dock_button(canvas_status.annotations_open))
-            .on_press(map_msg(DockAction::ToggleAnnotationsBar));
+            let notes_btn = hotkey_tooltip(
+                button(icon_with_text(
+                    UiIcon::Pen,
+                    "Пометки",
+                    13,
+                    12,
+                    tone_for(canvas_status.annotations_open),
+                    is_light,
+                ))
+                .padding([6, 9])
+                .style(dock_button(canvas_status.annotations_open))
+                .on_press(map_msg(DockAction::ToggleAnnotationsBar)),
+                "Панель пометок (N / T / A / S / P / E)",
+                tooltip::Position::Top,
+            );
 
-            let snap_btn = button(icon_with_text(
-                UiIcon::Magnet,
-                "Магниты",
-                13,
-                12,
-                tone_for(canvas_status.magnetic_snap),
-                is_light,
-            ))
-            .padding([6, 9])
-            .style(dock_button(canvas_status.magnetic_snap))
-            .on_press(map_msg(DockAction::ToggleMagneticSnap));
+            let snap_btn = hotkey_tooltip(
+                button(icon_with_text(
+                    UiIcon::Magnet,
+                    "Магниты",
+                    13,
+                    12,
+                    tone_for(canvas_status.magnetic_snap),
+                    is_light,
+                ))
+                .padding([6, 9])
+                .style(dock_button(canvas_status.magnetic_snap))
+                .on_press(map_msg(DockAction::ToggleMagneticSnap)),
+                "Магнитное выравнивание (M)",
+                tooltip::Position::Top,
+            );
 
             content = content
                 .push(vertical_divider())
@@ -205,15 +261,23 @@ pub fn view_bottom_dock<'a, Message: Clone + 'a>(
                 .push(snap_btn);
 
             if canvas_status.item_count > 0 {
-                let fit_all_btn = button(text("Вписать").size(12))
-                    .padding([6, 9])
-                    .style(dock_button(false))
-                    .on_press(map_msg(DockAction::CanvasFitAll));
+                let fit_all_btn = hotkey_tooltip(
+                    button(text("Вписать").size(12))
+                        .padding([6, 9])
+                        .style(dock_button(false))
+                        .on_press(map_msg(DockAction::CanvasFitAll)),
+                    "Вписать сцену или выделенное (F)",
+                    tooltip::Position::Top,
+                );
 
-                let export_btn = button(text("Экспорт").size(12))
-                    .padding([6, 11])
-                    .style(dock_button(true))
-                    .on_press(map_msg(DockAction::OpenExportModal));
+                let export_btn = hotkey_tooltip(
+                    button(text("Экспорт").size(12))
+                        .padding([6, 11])
+                        .style(dock_button(true))
+                        .on_press(map_msg(DockAction::OpenExportModal)),
+                    "Экспорт и конвертация (Ctrl+E)",
+                    tooltip::Position::Top,
+                );
 
                 content = content
                     .push(vertical_divider())

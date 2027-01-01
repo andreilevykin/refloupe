@@ -7,7 +7,7 @@ use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path};
 use iced::widget::image::{FilterMethod, Handle};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
-use crate::canvas::widget::{is_right_drag_exceeded, TouchpadGestureDetector, WheelGesture};
+use crate::canvas::widget::{classify_wheel_gesture, is_right_drag_exceeded, WheelGesture};
 use crate::viewer::viewport::{Viewport, ZoomMode, MAX_ZOOM, MIN_ZOOM};
 
 const DOUBLE_CLICK_MAX_GAP: Duration = Duration::from_millis(300);
@@ -50,7 +50,6 @@ pub struct QuadInteraction {
     last_cursor: Point,
     modifiers: Modifiers,
     last_global_modifiers: Modifiers,
-    wheel_detector: TouchpadGestureDetector,
     last_left_click: Option<(Instant, Point)>,
 }
 
@@ -154,10 +153,7 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
                     let Some(pos) = cursor.position_in(bounds) else {
                         return (canvas::event::Status::Ignored, None);
                     };
-                    match state
-                        .wheel_detector
-                        .classify(delta, state.modifiers, Instant::now())
-                    {
+                    match classify_wheel_gesture(delta, state.modifiers) {
                         WheelGesture::Ignore => (canvas::event::Status::Ignored, None),
                         WheelGesture::Zoom { steps } => {
                             let msg = (self.on_event_map)(ViewerQuadEvent::WheelZoom {

@@ -69,7 +69,7 @@ pub enum DraftCanvasPreview {
     },
 }
 
-/// Результат классификации события прокрутки колеса мыши или двухпальцевого жеста тачпада.
+/// Результат классификации события прокрутки колеса мыши или жеста тачпада.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WheelGesture {
     Ignore,
@@ -77,129 +77,107 @@ pub enum WheelGesture {
     Pan { delta_screen: Vec2 },
 }
 
-const TOUCHPAD_MOMENTUM_WINDOW: Duration = Duration::from_millis(280);
-const TOUCHPAD_LINE_TO_PX: f32 = 48.0;
+const WHEEL_LINE_TO_PX: f32 = 48.0;
 
-/// Автоматический детектор жестов Windows Precision Touchpad и колеса мыши (без ручного переключателя):
-/// - `Ctrl + Wheel` / щипок (Pinch) -> плавный зум в курсор;
-/// - `ScrollDelta::Pixels` -> двухосевое панорамирование;
-/// - `ScrollDelta::Lines` с горизонтальной составляющей (`x != 0`) или дробным `y` (Windows Precision Touchpad) ->
-///   двухосевое панорамирование с окном инерции `280 мс`, чтобы случайный целый шаг `y = 1.0` в середине свайпа не дёргал зум;
-/// - дискретное целое колесо мыши (`x == 0`, целый `y` вне жеста тачпада) -> плавный зум (с нормализацией 3-строчного шага Windows).
-#[derive(Debug, Default)]
-pub struct TouchpadGestureDetector {
-    last_touchpad_at: Option<Instant>,
-}
-
-impl TouchpadGestureDetector {
-    pub fn classify(
-        &mut self,
-        delta: mouse::ScrollDelta,
-        modifiers: Modifiers,
-        now: Instant,
-    ) -> WheelGesture {
-        if modifiers.control() {
-            self.last_touchpad_at = None;
-            let steps = match delta {
-                mouse::ScrollDelta::Lines { x, y } => {
-                    let dom = if y.abs() >= x.abs() { y } else { x };
-                    if dom.abs() >= 2.5 && (dom - dom.round()).abs() < 0.02 {
-                        dom / 3.0
-                    } else {
-                        dom
-                    }
-                }
-                mouse::ScrollDelta::Pixels { x, y } => {
-                    let dom = if y.abs() >= x.abs() { y } else { x };
-                    dom / 36.0
-                }
-            };
-            return if steps.abs() < 1e-4 {
-                WheelGesture::Ignore
-            } else {
-                WheelGesture::Zoom {
-                    steps: steps.clamp(-3.0, 3.0),
-                }
-            };
-        }
-
-        match delta {
-            mouse::ScrollDelta::Pixels { mut x, mut y } => {
-                self.last_touchpad_at = Some(now);
-                if modifiers.shift() && x.abs() < 1e-3 {
-                    x = y;
-                    y = 0.0;
-                }
-                if x.abs() < 0.05 && y.abs() < 0.05 {
-                    WheelGesture::Ignore
-                } else {
-                    WheelGesture::Pan {
-                        delta_screen: Vec2::new(x, y),
-                    }
-                }
-            }
-            mouse::ScrollDelta::Lines { x, y } => {
-                if modifiers.shift() {
-                    let horiz = if x.abs() > 1e-3 { x } else { y };
-                    return if horiz.abs() < 1e-4 {
-                        WheelGesture::Ignore
-                    } else {
-                        WheelGesture::Pan {
-                            delta_screen: Vec2::new(horiz * TOUCHPAD_LINE_TO_PX, 0.0),
-                        }
-                    };
-                }
-                if modifiers.alt() {
-                    return if y.abs() < 1e-4 {
-                        WheelGesture::Ignore
-                    } else {
-                        WheelGesture::Pan {
-                            delta_screen: Vec2::new(0.0, y * TOUCHPAD_LINE_TO_PX),
-                        }
-                    };
-                }
-
-                let has_horiz = x.abs() > 1e-4;
-                let is_fractional_y =
-                    y.abs() > 1e-4 && (y.abs() < 0.98 || (y - y.round()).abs() >= 0.02);
-                let in_momentum = self
-                    .last_touchpad_at
-                    .map_or(false, |t| now.saturating_duration_since(t) <= TOUCHPAD_MOMENTUM_WINDOW);
-
-                if has_horiz || is_fractional_y || in_momentum {
-                    if x.abs() < 1e-4 && y.abs() < 1e-4 {
-                        return WheelGesture::Ignore;
-                    }
-                    self.last_touchpad_at = Some(now);
-                    return WheelGesture::Pan {
-                        delta_screen: Vec2::new(x * TOUCHPAD_LINE_TO_PX, y * TOUCHPAD_LINE_TO_PX),
-                    };
-                }
-
-                if y.abs() < 1e-4 {
-                    WheelGesture::Ignore
-                } else {
-                    let norm_steps = if y.abs() >= 2.5 && (y - y.round()).abs() < 0.02 {
-                        y / 3.0
-                    } else {
-                        y
-                    };
-                    WheelGesture::Zoom {
-                        steps: norm_steps.clamp(-3.0, 3.0),
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Удобная обёртка без истории инерции (для разовой классификации и модульных тестов).
+/// Классифицирует прокрутку колеса мыши и жесты тачпада (как в базовой версии `v1.0.0`):
+/// - прокрутка на тачпаде (`Lines` и `Pixels`), щипок (`Ctrl + Wheel`) и колесо мыши по умолчанию
+///   сразу и плавно масштабируют в точку курсора (`Zoom`);
+/// - `Shift + прокрутка` двигает по горизонтали (`Pan X`);
+/// - `Alt + прокрутка` двигает по вертикали (`Pan Y`);
+/// - чисто горизонтальное отклонение колеса (`y == 0`, `x != 0`) двигает по горизонтали.
 pub fn classify_wheel_gesture(
     delta: mouse::ScrollDelta,
     modifiers: Modifiers,
 ) -> WheelGesture {
-    let mut detector = TouchpadGestureDetector::default();
-    detector.classify(delta, modifiers, Instant::now())
+    if modifiers.control() {
+        let steps = match delta {
+            mouse::ScrollDelta::Lines { x, y } => {
+                if y.abs() >= x.abs() {
+                    y
+                } else {
+                    x
+                }
+            }
+            mouse::ScrollDelta::Pixels { x, y } => {
+                let dom = if y.abs() >= x.abs() { y } else { x };
+                dom / WHEEL_LINE_TO_PX
+            }
+        };
+        return if steps.abs() < 1e-4 {
+            WheelGesture::Ignore
+        } else {
+            WheelGesture::Zoom {
+                steps: steps.clamp(-6.0, 6.0),
+            }
+        };
+    }
+
+    if modifiers.shift() {
+        let dx = match delta {
+            mouse::ScrollDelta::Lines { x, y } => {
+                let horiz = if x.abs() > 1e-3 { x } else { y };
+                horiz * WHEEL_LINE_TO_PX
+            }
+            mouse::ScrollDelta::Pixels { x, y } => {
+                if x.abs() > 0.05 {
+                    x
+                } else {
+                    y
+                }
+            }
+        };
+        return if dx.abs() < 0.05 {
+            WheelGesture::Ignore
+        } else {
+            WheelGesture::Pan {
+                delta_screen: Vec2::new(dx, 0.0),
+            }
+        };
+    }
+
+    if modifiers.alt() {
+        let dy = match delta {
+            mouse::ScrollDelta::Lines { y, .. } => y * WHEEL_LINE_TO_PX,
+            mouse::ScrollDelta::Pixels { y, .. } => y,
+        };
+        return if dy.abs() < 0.05 {
+            WheelGesture::Ignore
+        } else {
+            WheelGesture::Pan {
+                delta_screen: Vec2::new(0.0, dy),
+            }
+        };
+    }
+
+    match delta {
+        mouse::ScrollDelta::Lines { x, y } => {
+            if y.abs() >= 1e-4 {
+                WheelGesture::Zoom {
+                    steps: y.clamp(-6.0, 6.0),
+                }
+            } else if x.abs() > 1e-3 {
+                WheelGesture::Pan {
+                    delta_screen: Vec2::new(x * WHEEL_LINE_TO_PX, 0.0),
+                }
+            } else {
+                WheelGesture::Ignore
+            }
+        }
+        mouse::ScrollDelta::Pixels { x, y } => {
+            let steps = y / WHEEL_LINE_TO_PX;
+            if steps.abs() >= 1e-4 {
+                WheelGesture::Zoom {
+                    steps: steps.clamp(-6.0, 6.0),
+                }
+            } else if x.abs() >= 0.5 {
+                WheelGesture::Pan {
+                    delta_screen: Vec2::new(x, 0.0),
+                }
+            } else {
+                WheelGesture::Ignore
+            }
+        }
+    }
 }
 
 /// Интерактивные события бесконечного холста и слоя пометок Miro.
@@ -410,7 +388,6 @@ pub struct CanvasInteractionState {
     drag: DragState,
     modifiers: Modifiers,
     last_global_modifiers: Modifiers,
-    wheel_detector: TouchpadGestureDetector,
     last_click: Option<(Instant, Point, ClickTarget)>,
     last_reported_size: Vec2,
     toolbar_drag_origin: Option<Point>,
@@ -725,10 +702,7 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                         return (canvas::event::Status::Ignored, None);
                     };
 
-                    match state
-                        .wheel_detector
-                        .classify(delta, state.modifiers, Instant::now())
-                    {
+                    match classify_wheel_gesture(delta, state.modifiers) {
                         WheelGesture::Ignore => (canvas::event::Status::Ignored, None),
                         WheelGesture::Zoom { steps } => {
                             let msg = (self.map_msg)(CanvasWidgetEvent::WheelZoom {
@@ -2905,68 +2879,59 @@ mod tests {
 
     #[test]
     fn test_touchpad_and_mouse_wheel_gesture_classification() {
-        let t0 = Instant::now();
-        let mut detector = TouchpadGestureDetector::default();
-
-        // 1. Пиксельный свайп двумя пальцами по тачпаду -> панорамирование по X/Y
-        let pixel_swipe = mouse::ScrollDelta::Pixels { x: -24.0, y: 38.0 };
+        // 1. Пиксельная прокрутка тачпада (Pixels) -> плавный зум в курсор (как в v1.0.0)
+        let pixel_scroll = mouse::ScrollDelta::Pixels { x: -4.0, y: 24.0 };
         assert_eq!(
-            classify_wheel_gesture(pixel_swipe, Modifiers::empty()),
-            WheelGesture::Pan {
-                delta_screen: Vec2::new(-24.0, 38.0)
-            }
+            classify_wheel_gesture(pixel_scroll, Modifiers::empty()),
+            WheelGesture::Zoom { steps: 0.5 }
         );
 
-        // 2. Windows Precision Touchpad присылает дробные Lines { x, y } -> панорамирование (а не зум!)
-        let win_tp_vertical = mouse::ScrollDelta::Lines { x: 0.0, y: 0.35 };
-        assert!(matches!(
-            detector.classify(win_tp_vertical, Modifiers::empty(), t0),
-            WheelGesture::Pan { .. }
-        ));
-
-        // 3. Случайный целый шаг y = 1.0 через 50 мс в середине инерции тачпада остаётся панорамированием
-        let mid_swipe_int = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
-        assert!(matches!(
-            detector.classify(
-                mid_swipe_int,
-                Modifiers::empty(),
-                t0 + Duration::from_millis(50)
-            ),
-            WheelGesture::Pan { .. }
-        ));
-
-        // 4. Диагональный свайп двумя пальцами (x != 0 и y != 0) -> панорамирование по обеим осям
-        let diag_swipe = mouse::ScrollDelta::Lines { x: 0.25, y: 1.0 };
-        assert!(matches!(
-            classify_wheel_gesture(diag_swipe, Modifiers::empty()),
-            WheelGesture::Pan { delta_screen } if delta_screen.x > 0.0 && delta_screen.y > 0.0
-        ));
-
-        // 5. С зажатым Ctrl (жест щипка Pinch на Windows) — всегда зум
-        let pinch_res = detector.classify(
-            win_tp_vertical,
-            Modifiers::CTRL,
-            t0 + Duration::from_millis(60),
-        );
-        assert!(matches!(pinch_res, WheelGesture::Zoom { .. }));
-
-        // 6. После паузы (> 280 мс) дискретное колесо мыши (1 или 3 строки) плавно зумирует
-        let mouse_3_lines = mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 };
+        // 2. Дробные шаги Windows Precision Touchpad (даже с лёгким боковым смещением пальца) -> плавный зум
+        let win_tp_fractional = mouse::ScrollDelta::Lines { x: 0.04, y: 0.35 };
         assert_eq!(
-            detector.classify(
-                mouse_3_lines,
-                Modifiers::empty(),
-                t0 + Duration::from_millis(500)
+            classify_wheel_gesture(win_tp_fractional, Modifiers::empty()),
+            WheelGesture::Zoom { steps: 0.35 }
+        );
+
+        // 3. Щипок на тачпаде (Ctrl + Wheel) -> плавный зум
+        assert_eq!(
+            classify_wheel_gesture(win_tp_fractional, Modifiers::CTRL),
+            WheelGesture::Zoom { steps: 0.35 }
+        );
+        assert_eq!(
+            classify_wheel_gesture(
+                mouse::ScrollDelta::Pixels { x: 0.0, y: -48.0 },
+                Modifiers::CTRL
             ),
+            WheelGesture::Zoom { steps: -1.0 }
+        );
+
+        // 4. Дискретное колесо мыши -> зум без искусственного занижения
+        let mouse_wheel = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        assert_eq!(
+            classify_wheel_gesture(mouse_wheel, Modifiers::empty()),
             WheelGesture::Zoom { steps: 1.0 }
         );
 
-        // 7. Shift + колесо панорамирует по горизонтали
-        let mouse_1_line = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        // 5. Shift + прокрутка -> горизонтальный сдвиг, Alt + прокрутка -> вертикальный сдвиг
         assert_eq!(
-            classify_wheel_gesture(mouse_1_line, Modifiers::SHIFT),
+            classify_wheel_gesture(mouse_wheel, Modifiers::SHIFT),
             WheelGesture::Pan {
-                delta_screen: Vec2::new(TOUCHPAD_LINE_TO_PX, 0.0)
+                delta_screen: Vec2::new(WHEEL_LINE_TO_PX, 0.0)
+            }
+        );
+        assert_eq!(
+            classify_wheel_gesture(mouse_wheel, Modifiers::ALT),
+            WheelGesture::Pan {
+                delta_screen: Vec2::new(0.0, WHEEL_LINE_TO_PX)
+            }
+        );
+
+        // 6. Чисто горизонтальное отклонение колеса (y == 0, x != 0) -> горизонтальный сдвиг
+        assert_eq!(
+            classify_wheel_gesture(mouse::ScrollDelta::Lines { x: -1.0, y: 0.0 }, Modifiers::empty()),
+            WheelGesture::Pan {
+                delta_screen: Vec2::new(-WHEEL_LINE_TO_PX, 0.0)
             }
         );
     }

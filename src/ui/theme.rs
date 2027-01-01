@@ -1,5 +1,5 @@
-use iced::widget::{button, container, text};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::widget::{button, container, text, tooltip};
+use iced::{Background, Border, Color, Element, Shadow, Theme, Vector};
 
 use crate::io::settings::AppThemeMode;
 
@@ -337,4 +337,50 @@ pub fn color_swatch_button(
             shadow: Shadow::default(),
         }
     }
+}
+
+pub fn tooltip_container(theme: &Theme) -> container::Style {
+    let light = is_light_theme(theme);
+    container::Style {
+        background: Some(Background::Color(if light {
+            Color::from_rgba(0.985, 0.988, 0.996, 0.985)
+        } else {
+            Color::from_rgba(0.105, 0.108, 0.125, 0.985)
+        })),
+        text_color: Some(if light {
+            LIGHT_TEXT_PRIMARY
+        } else {
+            TEXT_PRIMARY
+        }),
+        border: Border {
+            color: if light {
+                Color::from_rgba(0.0, 0.0, 0.0, 0.16)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+            },
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if light { 0.14 } else { 0.44 }),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
+    }
+}
+
+/// Оборачивает кнопку или элемент управления компактной всплывающей подсказкой с горячей клавишей.
+pub fn hotkey_tooltip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: &'a str,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    let badge = container(text(tip).size(12))
+        .padding([5, 9])
+        .style(tooltip_container);
+
+    tooltip(content, badge, position)
+        .gap(6.0)
+        .padding(0.0)
+        .into()
 }
