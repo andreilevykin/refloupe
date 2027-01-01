@@ -7,14 +7,14 @@ use glam::Vec2;
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{self, Key, Modifiers};
-use iced::widget::image::Handle;
+use iced::mouse;
 use iced::widget::{
     button, column, container, horizontal_space, mouse_area, opaque, row, stack, text, tooltip,
     Space,
 };
 use iced::window;
 use iced::{
-    event, Alignment, Element, Event, Length, Padding, Size, Subscription, Task, Theme,
+    event, Alignment, Element, Event, Length, Padding, Point, Size, Subscription, Task, Theme,
 };
 
 use crate::canvas::annotations::{AnnotationTool, ShapeKind};
@@ -26,12 +26,13 @@ use crate::canvas::export::{
 use crate::canvas::importer::{
     decode_lod_upgrade_blocking, import_clipboard_to_canvas_blocking,
     import_paths_to_canvas_with_options_blocking, prepare_single_source_blocking,
-    BatchImportOutcome, ImportProgressTracker, ImportResumeDecision, PreparedCanvasAsset,
+    BatchImportOutcome, ImportProgressTracker, ImportResumeDecision, LodUpgradeOutput,
+    PreparedCanvasAsset,
 };
 use crate::canvas::item::{CanvasItemId, LodUpgradeTarget};
 use crate::canvas::transform::TransformCacheKey;
 use crate::canvas::layout::ArrangePreset;
-use crate::canvas::widget::CanvasWidgetEvent;
+use crate::canvas::widget::{classify_wheel_gesture, CanvasWidgetEvent, WheelGesture};
 use crate::canvas::CanvasWorkspace;
 use crate::io::archive::list_archive_images;
 use crate::io::converter::{
@@ -54,8 +55,9 @@ use crate::io::settings::{
     SavedDedupSetting,
 };
 use crate::io::source::{
-    detect_project_kind, is_project_file_path, is_supported_archive_path, retain_embedded_assets,
-    MediaSource, ProjectFileKind, ALL_IMAGE_EXTENSIONS, ARCHIVE_EXTENSIONS, PROJECT_EXTENSIONS,
+    clear_all_embedded_assets, detect_project_kind, is_project_file_path,
+    is_supported_archive_path, retain_embedded_assets, MediaSource, ProjectFileKind,
+    ALL_IMAGE_EXTENSIONS, ARCHIVE_EXTENSIONS, PROJECT_EXTENSIONS,
 };
 use crate::io::{format_file_size, read_clipboard_image};
 use crate::platform::explorer_order::list_directory_for_target;
@@ -204,7 +206,14 @@ pub enum Message {
     CanvasWidget(CanvasWidgetEvent),
     CanvasBatchImported(u64, BatchImportOutcome),
     CanvasSingleStaged(u64, Option<PreparedCanvasAsset>, bool, DedupRegistry),
-    CanvasLodUpgraded(u64, CanvasItemId, LodUpgradeTarget, TransformCacheKey, Result<Handle, String>),
+    CanvasLodUpgraded(
+        u64,
+        CanvasItemId,
+        LodUpgradeTarget,
+        TransformCacheKey,
+        Result<LodUpgradeOutput, String>,
+    ),
+    LodDebounceTick,
     CanvasDeleteSelected,
     CanvasUndo,
     CanvasRedo,
@@ -241,6 +250,11 @@ pub enum Message {
         modifiers: Modifiers,
     },
     ModifiersChanged(Modifiers),
+    GlobalCursorMoved(Point),
+    GlobalWheelScrolled {
+        delta: mouse::ScrollDelta,
+        captured_by_widget: bool,
+    },
     WindowUnfocused,
     WindowResized(Size),
 }
@@ -287,6 +301,8 @@ pub struct RefLoupeApp {
     active_import_tracker: Option<Arc<ImportProgressTracker>>,
     import_generation: u64,
     canvas_scene_generation: u64,
+    lod_in_flight: usize,
+    lod_debounce_deadline: Option<Instant>,
 
     // Оконные флаги и модалки
     menu_open: bool,
@@ -306,6 +322,7 @@ pub struct RefLoupeApp {
 
     project_modal_open: bool,
     is_saving_project: bool,
+    is_saving_autodraft: bool,
     recovery_available: bool,
     drawer_panel: DrawerPanelState,
 
@@ -314,6 +331,7 @@ pub struct RefLoupeApp {
     settings_state: SettingsModalState,
     pending_unsaved_action: Option<PendingUnsavedAction>,
     current_modifiers: Modifiers,
+    last_cursor_window: Option<Point>,
     is_fullscreen: bool,
 }
 
@@ -355,6 +373,8 @@ impl RefLoupeApp {
             active_import_tracker: None,
             import_generation: 0,
             canvas_scene_generation: 0,
+            lod_in_flight: 0,
+            lod_debounce_deadline: None,
             menu_open: false,
             context_menu: None,
             window_size: Size::new(1280.0, 800.0),
@@ -371,6 +391,7 @@ impl RefLoupeApp {
             batch_export_status: None,
             project_modal_open: false,
             is_saving_project: false,
+            is_saving_autodraft: false,
             recovery_available: has_recovery_draft(),
             drawer_panel: DrawerPanelState::default(),
             settings: loaded_settings,
@@ -378,6 +399,7 @@ impl RefLoupeApp {
             settings_state: SettingsModalState::default(),
             pending_unsaved_action: None,
             current_modifiers: Modifiers::empty(),
+            last_cursor_window: None,
             is_fullscreen: false,
         };
 
@@ -485,7 +507,20 @@ impl RefLoupeApp {
             );
         }
 
-        if self.canvas_workspace.is_dirty && self.canvas_workspace.total_object_count() > 0 {
+        let need_lod_tick = self.mode == WorkspaceMode::Canvas
+            && (self.lod_debounce_deadline.is_some()
+                || (self.lod_in_flight == 0
+                    && self.canvas_workspace.has_pending_placeholder_lods()));
+        if need_lod_tick {
+            subs.push(
+                iced::time::every(Duration::from_millis(50)).map(|_| Message::LodDebounceTick),
+            );
+        }
+
+        if self.canvas_workspace.is_dirty
+            && self.canvas_workspace.total_object_count() > 0
+            && self.should_auto_save_recovery_draft()
+        {
             subs.push(
                 iced::time::every(Duration::from_secs(45)).map(|_| Message::AutoDraftTick),
             );
@@ -925,14 +960,6 @@ impl RefLoupeApp {
                     let img_size = Vec2::new(w as f32, h as f32);
 
                     match quad_event {
-                        ViewerQuadEvent::WheelZoom {
-                            cursor_local,
-                            steps,
-                            viewport_size,
-                        } => {
-                            self.viewport.sync_bounds(viewport_size, img_size);
-                            self.viewport.zoom_at_cursor(cursor_local, steps);
-                        }
                         ViewerQuadEvent::Pan {
                             delta,
                             viewport_size,
@@ -982,11 +1009,26 @@ impl RefLoupeApp {
                     return self.maybe_refresh_drawer_metadata();
                 }
 
+                if let CanvasWidgetEvent::SyncViewport(vp) = ev {
+                    let top_off = self.top_bar_offset_px();
+                    self.window_size = Size::new(vp.x.max(320.0), (vp.y + top_off).max(240.0));
+                }
+                let is_continuous_nav = matches!(
+                    ev,
+                    CanvasWidgetEvent::WheelZoom { .. }
+                        | CanvasWidgetEvent::Pan { .. }
+                        | CanvasWidgetEvent::UpdateMoveDrag { .. }
+                );
                 self.context_menu = None;
                 let needs_lod_check = self.canvas_workspace.apply_widget_event(ev);
                 let meta_task = self.maybe_refresh_drawer_metadata();
                 if needs_lod_check {
-                    return Task::batch([self.schedule_canvas_lod_upgrades(), meta_task]);
+                    let lod_task = if is_continuous_nav {
+                        self.schedule_canvas_lod_debounced()
+                    } else {
+                        self.schedule_canvas_lod_upgrades()
+                    };
+                    return Task::batch([lod_task, meta_task]);
                 }
                 meta_task
             }
@@ -1048,6 +1090,7 @@ impl RefLoupeApp {
                 if scene_gen != self.canvas_scene_generation {
                     return Task::none();
                 }
+                self.lod_in_flight = self.lod_in_flight.saturating_sub(1);
                 if let Some(item) = self
                     .canvas_workspace
                     .items
@@ -1055,9 +1098,26 @@ impl RefLoupeApp {
                     .find(|it| it.id == item_id)
                 {
                     match target {
+                        LodUpgradeTarget::InitialLod => {
+                            item.thumb_256_loading = false;
+                            match result {
+                                Ok(LodUpgradeOutput::InitialLod { lod, orig_dims }) => {
+                                    item.lod = lod;
+                                    if orig_dims.0 > 0 && orig_dims.1 > 0 {
+                                        item.original_dims = orig_dims;
+                                    }
+                                    if item.has_nondestructive_transform() {
+                                        item.refresh_transform_cache(false);
+                                    }
+                                }
+                                _ => {
+                                    item.initial_lod_failed = true;
+                                }
+                            }
+                        }
                         LodUpgradeTarget::FullRes => {
                             item.full_res_loading = false;
-                            if let Ok(handle) = result {
+                            if let Ok(LodUpgradeOutput::Texture(handle)) = result {
                                 if !item.has_nondestructive_transform() {
                                     item.full_res = Some(handle);
                                 }
@@ -1065,13 +1125,13 @@ impl RefLoupeApp {
                         }
                         LodUpgradeTarget::Preview1024 => {
                             item.preview_1024_loading = false;
-                            if let Ok(handle) = result {
+                            if let Ok(LodUpgradeOutput::Texture(handle)) = result {
                                 item.preview_1024 = Some(handle);
                             }
                         }
                         LodUpgradeTarget::TransformedPreview1024 => {
                             item.preview_1024_loading = false;
-                            if let Ok(handle) = result {
+                            if let Ok(LodUpgradeOutput::Texture(handle)) = result {
                                 if item.transform_key() == key {
                                     item.derived_cache.preview_entry = Some((key, handle));
                                 }
@@ -1079,7 +1139,25 @@ impl RefLoupeApp {
                         }
                     }
                 }
+                // Если камера сейчас неподвижна — сразу подхватываем следующую пачку видимых карточек / превью
+                if self.mode == WorkspaceMode::Canvas && self.lod_debounce_deadline.is_none() {
+                    return self.schedule_canvas_lod_upgrades();
+                }
                 Task::none()
+            }
+
+            Message::LodDebounceTick => {
+                if self.mode != WorkspaceMode::Canvas {
+                    self.lod_debounce_deadline = None;
+                    return Task::none();
+                }
+                if let Some(deadline) = self.lod_debounce_deadline {
+                    if Instant::now() < deadline {
+                        return Task::none();
+                    }
+                    self.lod_debounce_deadline = None;
+                }
+                self.schedule_canvas_lod_upgrades()
             }
 
             Message::CanvasDeleteSelected => {
@@ -1675,6 +1753,8 @@ impl RefLoupeApp {
                         let is_pur_without_saved_cam = scene.project_path.is_none() && !is_recovery;
                         self.canvas_scene_generation =
                             self.canvas_scene_generation.wrapping_add(1);
+                        self.lod_in_flight = 0;
+                        self.lod_debounce_deadline = None;
                         self.staging_viewer_to_canvas = false;
                         self.slideshow.stop();
                         self.mode = WorkspaceMode::Canvas;
@@ -1896,9 +1976,12 @@ impl RefLoupeApp {
                 if !self.canvas_workspace.is_dirty
                     || self.canvas_workspace.total_object_count() == 0
                     || self.is_saving_project
+                    || self.is_saving_autodraft
+                    || !self.should_auto_save_recovery_draft()
                 {
                     return Task::none();
                 }
+                self.is_saving_autodraft = true;
                 let items = self.canvas_workspace.items.clone();
                 let anns = self.canvas_workspace.annotations.clone();
                 let cam_off = self.canvas_workspace.camera.offset;
@@ -1918,6 +2001,7 @@ impl RefLoupeApp {
             }
 
             Message::AutoDraftFinished => {
+                self.is_saving_autodraft = false;
                 self.recovery_available = has_recovery_draft();
                 Task::none()
             }
@@ -2514,33 +2598,44 @@ impl RefLoupeApp {
                     && self.canvas_workspace.total_object_count() > 0;
 
                 if has_unsaved {
-                    let items = self.canvas_workspace.items.clone();
-                    let anns = self.canvas_workspace.annotations.clone();
-                    let cam_off = self.canvas_workspace.camera.offset;
-                    let cam_zoom = self.canvas_workspace.camera.zoom;
-                    let dedup = self.canvas_workspace.dedup_mode;
-                    let snap = self.canvas_workspace.magnetic_snap_enabled;
-
+                    let allow_draft = self.should_auto_save_recovery_draft();
                     if self.settings.confirm_unsaved_close {
                         self.pending_unsaved_action = Some(PendingUnsavedAction::ExitApp);
-                        return Task::perform(
-                            async move {
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    save_recovery_draft_blocking(
-                                        items, anns, cam_off, cam_zoom, dedup, snap,
-                                    )
-                                })
-                                .await;
-                            },
-                            |_| Message::AutoDraftFinished,
-                        );
-                    } else {
+                        if allow_draft && !self.is_saving_autodraft {
+                            self.is_saving_autodraft = true;
+                            let items = self.canvas_workspace.items.clone();
+                            let anns = self.canvas_workspace.annotations.clone();
+                            let cam_off = self.canvas_workspace.camera.offset;
+                            let cam_zoom = self.canvas_workspace.camera.zoom;
+                            let dedup = self.canvas_workspace.dedup_mode;
+                            let snap = self.canvas_workspace.magnetic_snap_enabled;
+                            return Task::perform(
+                                async move {
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        save_recovery_draft_blocking(
+                                            items, anns, cam_off, cam_zoom, dedup, snap,
+                                        )
+                                    })
+                                    .await;
+                                },
+                                |_| Message::AutoDraftFinished,
+                            );
+                        }
+                        return Task::none();
+                    } else if allow_draft {
+                        let items = self.canvas_workspace.items.clone();
+                        let anns = self.canvas_workspace.annotations.clone();
+                        let cam_off = self.canvas_workspace.camera.offset;
+                        let cam_zoom = self.canvas_workspace.camera.zoom;
+                        let dedup = self.canvas_workspace.dedup_mode;
+                        let snap = self.canvas_workspace.magnetic_snap_enabled;
                         let _ = save_recovery_draft_blocking(
                             items, anns, cam_off, cam_zoom, dedup, snap,
                         );
                     }
                 }
 
+                clear_all_embedded_assets();
                 window::get_latest().and_then(window::close)
             }
 
@@ -2579,6 +2674,16 @@ impl RefLoupeApp {
                 self.current_modifiers = mods;
                 Task::none()
             }
+
+            Message::GlobalCursorMoved(pos) => {
+                self.last_cursor_window = Some(pos);
+                Task::none()
+            }
+
+            Message::GlobalWheelScrolled {
+                delta,
+                captured_by_widget,
+            } => self.handle_global_wheel_scroll(delta, captured_by_widget),
 
             Message::WindowUnfocused => {
                 self.current_modifiers = Modifiers::empty();
@@ -2623,6 +2728,118 @@ impl RefLoupeApp {
             0.0
         } else {
             40.0
+        }
+    }
+
+    /// Единый глобальный маршрутизатор прокрутки тачпада и колеса мыши на уровне окна:
+    /// работает в обход вложенных слоёв `Stack` / `hud_overlay`, не мешая прокрутке модалок, меню и шторки метаданных.
+    fn handle_global_wheel_scroll(
+        &mut self,
+        delta: mouse::ScrollDelta,
+        captured_by_widget: bool,
+    ) -> Task<Message> {
+        if captured_by_widget
+            || self.menu_open
+            || self.context_menu.is_some()
+            || self.settings_modal_open
+            || self.export_modal_open
+            || self.project_modal_open
+            || self.pending_unsaved_action.is_some()
+        {
+            return Task::none();
+        }
+
+        if self
+            .active_import_tracker
+            .as_ref()
+            .and_then(|t| t.detailed_snapshot().paused_scope)
+            .is_some()
+        {
+            return Task::none();
+        }
+
+        let top_off = self.top_bar_offset_px();
+        let vp_w = self.window_size.width.max(64.0);
+        let vp_h = (self.window_size.height - top_off).max(64.0);
+        let vp_size = Vec2::new(vp_w, vp_h);
+
+        let cursor_win = self
+            .last_cursor_window
+            .unwrap_or_else(|| Point::new(vp_w * 0.5, top_off + vp_h * 0.5));
+
+        if !is_cursor_in_wheel_workspace(
+            cursor_win,
+            self.window_size,
+            top_off,
+            self.drawer_open,
+        ) {
+            return Task::none();
+        }
+
+        if self.mode == WorkspaceMode::Canvas
+            && self.canvas_workspace.items.is_empty()
+            && self.canvas_workspace.annotations.is_empty()
+            && !self.canvas_workspace.annotations_panel_open
+        {
+            return Task::none();
+        }
+
+        let local_pos = Vec2::new(
+            cursor_win.x.clamp(0.0, vp_w),
+            (cursor_win.y - top_off).clamp(0.0, vp_h),
+        );
+
+        match classify_wheel_gesture(delta, self.current_modifiers) {
+            WheelGesture::Ignore => Task::none(),
+            WheelGesture::Zoom { steps } => match self.mode {
+                WorkspaceMode::Viewer => {
+                    if let Some(media) = &self.active_media {
+                        let (w, h) = media.content.dimensions();
+                        let img_size = Vec2::new(w as f32, h as f32);
+                        self.viewport.sync_bounds(vp_size, img_size);
+                        self.viewport.zoom_at_cursor(local_pos, steps);
+                    }
+                    Task::none()
+                }
+                WorkspaceMode::Canvas => {
+                    let needs_lod = self.canvas_workspace.apply_widget_event(
+                        CanvasWidgetEvent::WheelZoom {
+                            cursor_screen: local_pos,
+                            steps,
+                            viewport_size: vp_size,
+                        },
+                    );
+                    if needs_lod {
+                        self.schedule_canvas_lod_debounced()
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
+            WheelGesture::Pan { delta_screen } => match self.mode {
+                WorkspaceMode::Viewer => {
+                    if let Some(media) = &self.active_media {
+                        let (w, h) = media.content.dimensions();
+                        let img_size = Vec2::new(w as f32, h as f32);
+                        self.viewport.sync_bounds(vp_size, img_size);
+                        self.viewport.pan(delta_screen);
+                    }
+                    Task::none()
+                }
+                WorkspaceMode::Canvas => {
+                    let needs_lod = self.canvas_workspace.apply_widget_event(
+                        CanvasWidgetEvent::Pan {
+                            delta_screen,
+                            viewport_size: vp_size,
+                        },
+                    );
+                    if needs_lod {
+                        self.schedule_canvas_lod_debounced()
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
         }
     }
 
@@ -3055,7 +3272,10 @@ impl RefLoupeApp {
 
     fn execute_pending_unsaved_action(&mut self, action: PendingUnsavedAction) -> Task<Message> {
         match action {
-            PendingUnsavedAction::ExitApp => window::get_latest().and_then(window::close),
+            PendingUnsavedAction::ExitApp => {
+                clear_all_embedded_assets();
+                window::get_latest().and_then(window::close)
+            }
             PendingUnsavedAction::OpenProject { path, is_recovery } => {
                 self.begin_open_project_file(path, is_recovery)
             }
@@ -3069,6 +3289,8 @@ impl RefLoupeApp {
         }
         self.import_generation = self.import_generation.wrapping_add(1);
         self.canvas_scene_generation = self.canvas_scene_generation.wrapping_add(1);
+        self.lod_in_flight = 0;
+        self.lod_debounce_deadline = None;
         self.staging_viewer_to_canvas = false;
         self.context_menu = None;
 
@@ -3237,12 +3459,40 @@ impl RefLoupeApp {
         )
     }
 
+    /// Определяет, безопасно ли фоново писать авточерновик `.rfb`:
+    /// для гигантских сцен (> 1 000 фото) или встроенных `.pur` весом > 256 МБ авточерновик отключается,
+    /// чтобы не копировать гигабайты на диск каждые 45 секунд и не тормозить закрытие окна.
+    fn should_auto_save_recovery_draft(&self) -> bool {
+        if self.canvas_workspace.items.len() > 1_000 {
+            return false;
+        }
+        let embedded_bytes: u64 = self
+            .canvas_workspace
+            .items
+            .iter()
+            .filter(|it| matches!(it.source, MediaSource::Embedded { .. }))
+            .map(|it| it.file_size_bytes)
+            .sum();
+        embedded_bytes <= 256 * 1024 * 1024
+    }
+
+    /// Мгновенно выгружает невидимые текстуры и откладывает запуск новых фоновых чтений на 85 мс,
+    /// чтобы активный зум тачпадом или панорамирование не создавали шторм обращений к диску.
+    fn schedule_canvas_lod_debounced(&mut self) -> Task<Message> {
+        self.canvas_workspace.evict_out_of_view_lod();
+        self.lod_debounce_deadline = Some(Instant::now() + Duration::from_millis(85));
+        Task::none()
+    }
+
     fn schedule_canvas_lod_upgrades(&mut self) -> Task<Message> {
-        let requests = self.canvas_workspace.reconcile_lod_budget();
+        const MAX_LOD_IN_FLIGHT: usize = 6;
+        let budget = MAX_LOD_IN_FLIGHT.saturating_sub(self.lod_in_flight);
+        let requests = self.canvas_workspace.reconcile_lod_budget_limited(budget);
         if requests.is_empty() {
             return Task::none();
         }
 
+        self.lod_in_flight += requests.len();
         let scene_gen = self.canvas_scene_generation;
         let mut tasks = Vec::with_capacity(requests.len());
         for req in requests {
@@ -4242,7 +4492,14 @@ impl RefLoupeApp {
             .spacing(12)
             .align_y(Alignment::Center);
 
-            if let Some(ref note) = self.canvas_workspace.last_status {
+            if let Some((loaded_prev, total_prev)) = self.canvas_workspace.placeholder_lod_progress()
+            {
+                info_row = info_row.push(
+                    container(text(format!("Превью: {} / {}", loaded_prev, total_prev)).size(11))
+                        .padding([2, 8])
+                        .style(accent_badge_container),
+                );
+            } else if let Some(ref note) = self.canvas_workspace.last_status {
                 info_row = info_row.push(
                     container(text(note.as_str()).size(11))
                         .padding([2, 8])
@@ -4346,7 +4603,6 @@ impl RefLoupeApp {
                 Vec2::new(w as f32, h as f32),
                 &self.viewport,
                 self.is_viewer_hand_active(),
-                self.current_modifiers,
                 Message::ViewerQuad,
             );
         }
@@ -4578,6 +4834,13 @@ fn handle_global_event(
         Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
         Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
         Event::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused),
+        Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Message::GlobalCursorMoved(position))
+        }
+        Event::Mouse(mouse::Event::WheelScrolled { delta }) => Some(Message::GlobalWheelScrolled {
+            delta,
+            captured_by_widget: status == event::Status::Captured,
+        }),
         Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
             Some(Message::ModifiersChanged(mods))
         }
@@ -4609,5 +4872,45 @@ fn handle_global_event(
             Some(Message::KeyReleased { key, modifiers })
         }
         _ => None,
+    }
+}
+
+/// Проверяет, находится ли курсор в рабочей зоне холста/просмотра (а не над шапкой или открытой шторкой метаданных).
+fn is_cursor_in_wheel_workspace(
+    cursor_win: Point,
+    window_size: Size,
+    top_bar_px: f32,
+    drawer_open: bool,
+) -> bool {
+    if cursor_win.x < 0.0
+        || cursor_win.y < top_bar_px
+        || cursor_win.x > window_size.width
+        || cursor_win.y > window_size.height
+    {
+        return false;
+    }
+    if drawer_open && cursor_win.x >= (window_size.width - 360.0).max(0.0) {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod global_wheel_tests {
+    use super::*;
+
+    #[test]
+    fn test_global_wheel_workspace_zone_guards_top_bar_and_drawer() {
+        let win = Size::new(1280.0, 800.0);
+
+        // В обычном режиме шапка (y < 40) блокирует зум холста
+        assert!(!is_cursor_in_wheel_workspace(Point::new(500.0, 20.0), win, 40.0, false));
+        // В полном экране (F11, top_bar_px = 0) верхний край окна доступен для зума
+        assert!(is_cursor_in_wheel_workspace(Point::new(500.0, 20.0), win, 0.0, false));
+        // В центре холста — всегда разрешено
+        assert!(is_cursor_in_wheel_workspace(Point::new(640.0, 400.0), win, 40.0, false));
+        // При открытой правой шторке метаданных её зона (~360 px справа) пропускает прокрутку в список EXIF
+        assert!(!is_cursor_in_wheel_workspace(Point::new(1100.0, 400.0), win, 40.0, true));
+        assert!(is_cursor_in_wheel_workspace(Point::new(700.0, 400.0), win, 40.0, true));
     }
 }

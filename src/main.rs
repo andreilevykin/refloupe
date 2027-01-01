@@ -7,12 +7,79 @@ mod platform;
 mod ui;
 mod viewer;
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use app::RefLoupeApp;
 use iced::{window, Size};
 
+fn resolve_crash_log_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("refloupe_crash.log"));
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let app_dir = PathBuf::from(local_app_data).join("RefLoupe");
+        let _ = std::fs::create_dir_all(&app_dir);
+        out.push(app_dir.join("refloupe_crash.log"));
+    }
+    out.push(std::env::temp_dir().join("refloupe_crash.log"));
+    out
+}
+
+fn install_crash_logger() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+
+        let report = format!(
+            "=== RefLoupe v{} CRASH (unix={}) ===\nthread: {}\nlocation: {}\nmessage: {}\n\n",
+            env!("CARGO_PKG_VERSION"),
+            unix_secs,
+            thread_name,
+            location,
+            payload
+        );
+
+        for candidate in resolve_crash_log_candidates() {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&candidate) {
+                if f.write_all(report.as_bytes()).is_ok() {
+                    let _ = f.flush();
+                    break;
+                }
+            }
+        }
+
+        prev_hook(info);
+    }));
+}
+
 fn main() -> iced::Result {
+    install_crash_logger();
+    io::source::cleanup_stale_pur2_temp_files();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

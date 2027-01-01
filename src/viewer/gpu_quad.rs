@@ -1,13 +1,12 @@
 use std::time::{Duration, Instant};
 
 use glam::Vec2;
-use iced::keyboard::{self, Modifiers};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path};
 use iced::widget::image::{FilterMethod, Handle};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
-use crate::canvas::widget::{classify_wheel_gesture, is_right_drag_exceeded, WheelGesture};
+use crate::canvas::widget::is_right_drag_exceeded;
 use crate::viewer::viewport::{Viewport, ZoomMode, MAX_ZOOM, MIN_ZOOM};
 
 const DOUBLE_CLICK_MAX_GAP: Duration = Duration::from_millis(300);
@@ -16,11 +15,6 @@ const DOUBLE_CLICK_MAX_DIST: f32 = 6.0;
 /// События интерактивного GPU-вьюпорта для родительского `RefLoupeApp`.
 #[derive(Debug, Clone)]
 pub enum ViewerQuadEvent {
-    WheelZoom {
-        cursor_local: Vec2,
-        steps: f32,
-        viewport_size: Vec2,
-    },
     Pan {
         delta: Vec2,
         viewport_size: Vec2,
@@ -42,24 +36,22 @@ enum QuadDragKind {
     RightPending,
 }
 
-/// Внутреннее состояние мыши/тачпада вьюпорта (перетаскивание, ПКМ-меню, модификаторы и двойной клик).
+/// Внутреннее состояние мыши/тачпада вьюпорта (перетаскивание, ПКМ-меню и двойной клик).
 #[derive(Debug, Default)]
 pub struct QuadInteraction {
     drag_kind: QuadDragKind,
     press_origin: Point,
     last_cursor: Point,
-    modifiers: Modifiers,
-    last_global_modifiers: Modifiers,
     last_left_click: Option<(Instant, Point)>,
 }
 
-/// Виджет аппаратной отрисовки текущего кадра с зумом в точку курсора, поддержкой тачпада и режима «Рука».
+/// Виджет аппаратной отрисовки текущего кадра с перетаскиванием, ПКМ-меню и режимом «Рука»
+/// (прокрутка тачпада и колеса маршрутизируется глобально в `app.rs`).
 pub struct GpuImageQuad<'a, Message> {
     handle: &'a Handle,
     image_size: Vec2,
     viewport: &'a Viewport,
     hand_pan_active: bool,
-    global_modifiers: Modifiers,
     on_event_map: fn(ViewerQuadEvent) -> Message,
 }
 
@@ -69,7 +61,6 @@ impl<'a, Message: 'a> GpuImageQuad<'a, Message> {
         image_size: Vec2,
         viewport: &'a Viewport,
         hand_pan_active: bool,
-        global_modifiers: Modifiers,
         on_event_map: fn(ViewerQuadEvent) -> Message,
     ) -> Element<'a, Message> {
         Canvas::new(Self {
@@ -77,7 +68,6 @@ impl<'a, Message: 'a> GpuImageQuad<'a, Message> {
             image_size,
             viewport,
             hand_pan_active,
-            global_modifiers,
             on_event_map,
         })
         .width(Length::Fill)
@@ -130,49 +120,8 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
     ) -> (canvas::event::Status, Option<Message>) {
         let vp_size = Vec2::new(bounds.width, bounds.height);
 
-        if self.global_modifiers != state.last_global_modifiers {
-            state.modifiers = self.global_modifiers;
-            state.last_global_modifiers = self.global_modifiers;
-        }
-
         match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
-                state.modifiers = mods;
-                (canvas::event::Status::Ignored, None)
-            }
-            Event::Keyboard(
-                keyboard::Event::KeyPressed { modifiers, .. }
-                | keyboard::Event::KeyReleased { modifiers, .. },
-            ) => {
-                state.modifiers = modifiers;
-                (canvas::event::Status::Ignored, None)
-            }
-
             Event::Mouse(mouse_event) => match mouse_event {
-                mouse::Event::WheelScrolled { delta } => {
-                    let Some(pos) = cursor.position_in(bounds) else {
-                        return (canvas::event::Status::Ignored, None);
-                    };
-                    match classify_wheel_gesture(delta, state.modifiers) {
-                        WheelGesture::Ignore => (canvas::event::Status::Ignored, None),
-                        WheelGesture::Zoom { steps } => {
-                            let msg = (self.on_event_map)(ViewerQuadEvent::WheelZoom {
-                                cursor_local: Vec2::new(pos.x, pos.y),
-                                steps,
-                                viewport_size: vp_size,
-                            });
-                            (canvas::event::Status::Captured, Some(msg))
-                        }
-                        WheelGesture::Pan { delta_screen } => {
-                            let msg = (self.on_event_map)(ViewerQuadEvent::Pan {
-                                delta: delta_screen,
-                                viewport_size: vp_size,
-                            });
-                            (canvas::event::Status::Captured, Some(msg))
-                        }
-                    }
-                }
-
                 mouse::Event::ButtonPressed(mouse::Button::Middle) => {
                     if let Some(pos) = cursor.position_in(bounds) {
                         state.drag_kind = QuadDragKind::Pan;

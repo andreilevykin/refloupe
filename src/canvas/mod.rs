@@ -1638,16 +1638,38 @@ impl CanvasWorkspace {
         any.then_some((min, max))
     }
 
-    /// Управляет двухступенчатым бюджетом VRAM (`1024 px` и `FullRes 1:1`):
-    /// немедленно выгружает текстуры невидимых или мелких карточек и ставит в очередь самые крупные видимые кадры.
-    pub fn reconcile_lod_budget(&mut self) -> Vec<LodUpgradeRequest> {
+    /// Возвращает `true`, если на холсте ещё остались ленивые серые заглушки (как при мгновенном открытии 9-ГБ `.pur`),
+    /// которым нужна фоновая подгрузка базового превью (`64 px` + `256 px`).
+    pub fn has_pending_placeholder_lods(&self) -> bool {
+        self.items.iter().any(CanvasItem::needs_initial_lod)
+    }
+
+    /// Возвращает `(готовых, всего)` для индикатора фоновой подгрузки превью в шапке, пока на доске есть заглушки.
+    pub fn placeholder_lod_progress(&self) -> Option<(usize, usize)> {
+        let total = self.items.len();
+        if total == 0 {
+            return None;
+        }
+        let pending = self
+            .items
+            .iter()
+            .filter(|it| it.lod.is_placeholder && !it.initial_lod_failed && !it.missing_source)
+            .count();
+        if pending == 0 {
+            None
+        } else {
+            Some((total.saturating_sub(pending), total))
+        }
+    }
+
+    /// Мгновенно выгружает из VRAM невидимые и слишком мелкие текстуры `FullRes` и `Preview1024`
+    /// (вызывается на каждый шаг зума/панорамирования без запуска тяжёлых дисковых чтений).
+    pub fn evict_out_of_view_lod(&mut self) {
         let (vis_min, vis_max) = self.camera.visible_world_bounds();
         let vp_center = (vis_min + vis_max) * 0.5;
         let zoom = self.camera.zoom;
         let max_prev = self.max_preview_textures.max(16);
-        let max_full = self.max_full_res_textures.max(4);
 
-        // 1. Выгрузка невидимых и мелких текстур `FullRes` и `Preview1024`
         for item in &mut self.items {
             let is_crop_target = self.active_crop_id == Some(item.id);
             let visible = is_crop_target || item.intersects_rect(vis_min, vis_max);
@@ -1667,7 +1689,6 @@ impl CanvasWorkspace {
             }
         }
 
-        // 2. Если видимых `preview_1024` больше бюджета — выгружаем самые дальние от центра экрана
         let mut active_prev_indices: Vec<(usize, f32)> = self
             .items
             .iter()
@@ -1694,6 +1715,28 @@ impl CanvasWorkspace {
                 }
             }
         }
+    }
+
+    /// Управляет многоступенчатым бюджетом VRAM (`InitialLod 64/256 px`, `Preview1024` и `FullRes 1:1`):
+    /// выгружает невидимые текстуры и возвращает не более `max_new_requests` приоритетных задач догрузки.
+    pub fn reconcile_lod_budget(&mut self) -> Vec<LodUpgradeRequest> {
+        self.reconcile_lod_budget_limited(16)
+    }
+
+    pub fn reconcile_lod_budget_limited(
+        &mut self,
+        max_new_requests: usize,
+    ) -> Vec<LodUpgradeRequest> {
+        self.evict_out_of_view_lod();
+        if max_new_requests == 0 {
+            return Vec::new();
+        }
+
+        let (vis_min, vis_max) = self.camera.visible_world_bounds();
+        let vp_center = (vis_min + vis_max) * 0.5;
+        let zoom = self.camera.zoom;
+        let max_prev = self.max_preview_textures.max(16);
+        let max_full = self.max_full_res_textures.max(4);
 
         let mut active_prev_count = self
             .items
@@ -1711,40 +1754,74 @@ impl CanvasWorkspace {
             .filter(|it| it.full_res.is_some() || it.full_res_loading)
             .count();
 
-        // 3. Собираем кандидатов на догрузку, приоритизируя самые крупные на экране карточки
-        let mut candidates: Vec<(usize, f32, LodUpgradeTarget)> = Vec::new();
+        // 1. Приоритет №1 — видимые на экране ленивые заглушки (`InitialLod`: от центра экрана наружу, как в PureRef),
+        //    затем крупные видимые карточки на `Preview1024` / `FullRes`.
+        let mut visible_placeholders: Vec<(usize, f32)> = Vec::new();
+        let mut upgrade_candidates: Vec<(usize, f32, LodUpgradeTarget)> = Vec::new();
+
         for (idx, item) in self.items.iter().enumerate() {
             let is_crop_target = self.active_crop_id == Some(item.id);
             if !is_crop_target && !item.intersects_rect(vis_min, vis_max) {
                 continue;
             }
+
+            if item.needs_initial_lod() {
+                let dist_sq = (item.center() - vp_center).length_squared();
+                visible_placeholders.push((idx, dist_sq));
+                continue;
+            }
+
             let screen_area = (item.size.x * zoom) * (item.size.y * zoom);
 
             if is_crop_target
+                && !item.lod.is_placeholder
                 && item.preview_1024.is_none()
                 && !item.preview_1024_loading
                 && !item.missing_source
                 && item.original_dims.0.max(item.original_dims.1) > 256
                 && !matches!(item.source, MediaSource::Clipboard { .. })
             {
-                candidates.push((idx, f32::MAX, LodUpgradeTarget::Preview1024));
+                upgrade_candidates.push((idx, f32::MAX, LodUpgradeTarget::Preview1024));
                 continue;
             }
 
             let (_, upgrade_opt) = item.select_best_handle(zoom);
             if let Some(target) = upgrade_opt {
-                candidates.push((idx, screen_area, target));
+                if target != LodUpgradeTarget::InitialLod {
+                    upgrade_candidates.push((idx, screen_area, target));
+                }
             }
         }
 
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+        visible_placeholders.sort_by(|a, b| a.1.total_cmp(&b.1));
+        upgrade_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-        let mut requests = Vec::new();
-        for (idx, _, target) in candidates {
-            if requests.len() >= 16 {
+        let mut requests = Vec::with_capacity(max_new_requests);
+
+        for (idx, _) in visible_placeholders {
+            if requests.len() >= max_new_requests {
+                break;
+            }
+            let item = &mut self.items[idx];
+            item.thumb_256_loading = true;
+            requests.push(LodUpgradeRequest {
+                item_id: item.id,
+                source: item.source.clone(),
+                target: LodUpgradeTarget::InitialLod,
+                rotation_deg: item.rotation_deg,
+                flip_x: item.flip_x,
+                flip_y: item.flip_y,
+                crop_uv: item.crop_uv,
+                transform_key: item.transform_key(),
+            });
+        }
+
+        for (idx, _, target) in upgrade_candidates {
+            if requests.len() >= max_new_requests {
                 break;
             }
             match target {
+                LodUpgradeTarget::InitialLod => {}
                 LodUpgradeTarget::FullRes => {
                     if active_full_count >= max_full {
                         continue;
@@ -1774,6 +1851,36 @@ impl CanvasWorkspace {
                         item_id: item.id,
                         source: item.source.clone(),
                         target,
+                        rotation_deg: item.rotation_deg,
+                        flip_x: item.flip_x,
+                        flip_y: item.flip_y,
+                        crop_uv: item.crop_uv,
+                        transform_key: item.transform_key(),
+                    });
+                }
+            }
+        }
+
+        // 2. Если всё видимое уже загружено — мягко догреваем до 2 ближайших внеэкранных заглушек,
+        //    чтобы к моменту прокрутки они уже имели 64 px + средний тон.
+        if requests.is_empty() {
+            let bg_cap = max_new_requests.min(2);
+            let mut offscreen_placeholders: Vec<(usize, f32)> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.needs_initial_lod())
+                .map(|(idx, it)| (idx, (it.center() - vp_center).length_squared()))
+                .collect();
+            if !offscreen_placeholders.is_empty() {
+                offscreen_placeholders.sort_by(|a, b| a.1.total_cmp(&b.1));
+                for (idx, _) in offscreen_placeholders.into_iter().take(bg_cap) {
+                    let item = &mut self.items[idx];
+                    item.thumb_256_loading = true;
+                    requests.push(LodUpgradeRequest {
+                        item_id: item.id,
+                        source: item.source.clone(),
+                        target: LodUpgradeTarget::InitialLod,
                         rotation_deg: item.rotation_deg,
                         flip_x: item.flip_x,
                         flip_y: item.flip_y,
@@ -2663,5 +2770,39 @@ mod step3_order_tests {
         let reqs_far = ws.reconcile_lod_budget();
         assert!(reqs_far.is_empty());
         assert!(ws.items[0].preview_1024.is_none());
+    }
+
+    #[test]
+    fn test_lazy_placeholder_lod_prioritizes_viewport_center_and_respects_concurrency_cap() {
+        let mut ws = CanvasWorkspace::new();
+        ws.camera.sync_viewport_size(Vec2::new(1000.0, 800.0));
+        ws.camera.offset = Vec2::ZERO;
+        ws.camera.zoom = 1.0;
+
+        let ph_lod = Arc::new(crate::io::formats::build_placeholder_lod());
+        // Карточка #1 — в углу, #2 — точно в центре экрана (500, 400), #3 — далеко за пределами экрана
+        let positions = [
+            (1u64, Vec2::new(10.0, 10.0)),
+            (2u64, Vec2::new(450.0, 350.0)),
+            (3u64, Vec2::new(8000.0, 8000.0)),
+        ];
+        for (id, pos) in positions {
+            ws.items.push(CanvasItem::new(
+                id,
+                MediaSource::DiskFile(PathBuf::from(format!("lazy_{}.jpg", id))),
+                pos,
+                Vec2::new(100.0, 100.0),
+                (1920, 1080),
+                500_000,
+                id as i64,
+                Arc::clone(&ph_lod),
+            ));
+        }
+
+        assert_eq!(ws.placeholder_lod_progress(), Some((0, 3)));
+        let batch = ws.reconcile_lod_budget_limited(1);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].item_id, 2);
+        assert_eq!(batch[0].target, LodUpgradeTarget::InitialLod);
     }
 }

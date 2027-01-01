@@ -23,14 +23,23 @@ impl RgbaBitmap {
     }
 }
 
-/// Сверхлёгкий базовый уровень текстуры (`256 px`) для бесконечного холста:
-/// позволяет держать на доске тысячи 24-МП фото (~350 КБ на карточку вместо 8+ МБ),
-/// а уровни `1024 px` и `Оригинал 1:1` подгружаются по бюджету строго для видимых на экране карточек.
+/// Пятиступенчатая пирамида детализации в стиле PureRef:
+/// 1. `< 12 px` (или ожидание фонового декодирования): ровная плашка среднего тона `avg_rgb` (0 байт GPU).
+/// 2. `12..=68 px`: микро-превью `micro_64` (~16 КБ VRAM) — сверхлёгкий постоянный слой обзора тысяч фото.
+/// 3. `68..=270 px`: превью `thumb_256` (~256 КБ).
+/// 4. `270..=1150 px`: `CanvasItem::preview_1024` (подгружается и выгружается по бюджету).
+/// 5. `> 1150 px`: `CanvasItem::full_res` (оригинал `1:1` для карточек в фокусе).
 #[derive(Debug, Clone)]
 pub struct LodPyramid {
-    /// Лёгкая GPU-текстура до 256 px по длинной стороне (~256 КБ VRAM) — для общего обзора холста.
+    /// Сверхлёгкая GPU-текстура до 64 px по длинной стороне (~16 КБ VRAM) — для обзора «Вписать» на тысячах фото.
+    pub micro_64: Handle,
+    /// Средний цветовой тон изображения `[R, G, B]` (3 байта) для мгновенной заливки при сильном отдалении.
+    pub avg_rgb: [u8; 3],
+    /// `true`, если карточка создана мгновенно (как серый прямоугольник PureRef) и ждёт фонового декодирования.
+    pub is_placeholder: bool,
+    /// Базовая текстура до 256 px по длинной стороне (для ленивых карточек `is_placeholder == true` — 1×1 заглушка).
     pub thumb_256: Handle,
-    /// Исходный буфер 256 px в RAM для мгновенного предпросмотра поворота/обрезки и `pHash`.
+    /// Компактный CPU-буфер до 64 px в RAM (~16 КБ вместо 256 КБ!) для мгновенного поворота/обрезки, `pHash` и резервного превью.
     pub thumb_bmp: RgbaBitmap,
     /// Полный оригинал в памяти только для кадров из буфера обмена (чтобы склейка 1:1 не теряла пиксели).
     pub in_memory_original: Option<Arc<RgbaBitmap>>,
@@ -133,15 +142,83 @@ pub fn inspect_jpeg_stream(bytes: &[u8]) -> Option<JpegStreamInfo> {
     })
 }
 
-/// Строит компактный базовый уровень `<= 256 px` без постоянного хранения 4-МБ копий `1024 px` в RAM/VRAM.
+/// Быстро вычисляет средний цветовой тон `[R, G, B]` изображения прореженной выборкой (~до 256 пикселей).
+pub fn compute_average_rgb(bitmap: &RgbaBitmap) -> [u8; 3] {
+    let total_px = (bitmap.width as usize).saturating_mul(bitmap.height as usize);
+    if total_px == 0 || bitmap.rgba.len() < 4 {
+        return [0x32, 0x34, 0x3E];
+    }
+    let avail_px = (bitmap.rgba.len() / 4).min(total_px);
+    let step = (avail_px / 256).max(1);
+
+    let mut r_sum: u64 = 0;
+    let mut g_sum: u64 = 0;
+    let mut b_sum: u64 = 0;
+    let mut count: u64 = 0;
+
+    let mut px = 0usize;
+    while px < avail_px {
+        let off = px * 4;
+        let a = bitmap.rgba[off + 3] as u64;
+        let inv_a = 255 - a;
+        // Смешиваем полупрозрачные пиксели с нейтральным тёмным фоном холста
+        let r = (bitmap.rgba[off] as u64 * a + 0x26 * inv_a) / 255;
+        let g = (bitmap.rgba[off + 1] as u64 * a + 0x28 * inv_a) / 255;
+        let b = (bitmap.rgba[off + 2] as u64 * a + 0x30 * inv_a) / 255;
+        r_sum += r;
+        g_sum += g;
+        b_sum += b;
+        count += 1;
+        px += step;
+    }
+
+    if count == 0 {
+        [0x32, 0x34, 0x3E]
+    } else {
+        [
+            (r_sum / count).min(255) as u8,
+            (g_sum / count).min(255) as u8,
+            (b_sum / count).min(255) as u8,
+        ]
+    }
+}
+
+/// Создаёт сверхлёгкую заглушку `LodPyramid` (1×1 серый пиксель, ~0 байт RAM/VRAM)
+/// для мгновенного отображения тысяч карточек на доске до фонового декодирования превью (как в PureRef).
+pub fn build_placeholder_lod() -> LodPyramid {
+    let rgba = vec![0x2D, 0x2F, 0x38, 0xFF];
+    let h1 = Handle::from_rgba(1, 1, rgba.clone());
+    LodPyramid {
+        micro_64: h1.clone(),
+        avg_rgb: [0x2D, 0x2F, 0x38],
+        is_placeholder: true,
+        thumb_256: h1,
+        thumb_bmp: RgbaBitmap {
+            width: 1,
+            height: 1,
+            rgba,
+        },
+        in_memory_original: None,
+    }
+}
+
+/// Строит пятиступенчатую пирамиду `LodPyramid`:
+/// - `avg_rgb` (3 байта) для дальнего обзора;
+/// - `micro_64` + CPU-буфер `thumb_bmp` (`<= 64 px`, ~16 КБ RAM вместо 256 КБ — в 16× экономичнее!);
+/// - `thumb_256` (`<= 256 px`) для среднего плана.
 pub fn build_lod_pyramid(bitmap: &RgbaBitmap) -> LodPyramid {
     let w = bitmap.width.max(1);
     let h = bitmap.height.max(1);
     let max_side = w.max(h);
+    let avg_rgb = compute_average_rgb(bitmap);
 
-    if max_side <= 256 {
+    if max_side <= 64 {
+        let h_small = bitmap.to_handle_cloned();
         return LodPyramid {
-            thumb_256: bitmap.to_handle_cloned(),
+            micro_64: h_small.clone(),
+            avg_rgb,
+            is_placeholder: false,
+            thumb_256: h_small,
             thumb_bmp: bitmap.clone(),
             in_memory_original: None,
         };
@@ -150,22 +227,36 @@ pub fn build_lod_pyramid(bitmap: &RgbaBitmap) -> LodPyramid {
     let Some(src_img) = RgbaImage::from_raw(w, h, bitmap.rgba.clone()) else {
         let fallback = bitmap.to_handle_cloned();
         return LodPyramid {
+            micro_64: fallback.clone(),
+            avg_rgb,
+            is_placeholder: false,
             thumb_256: fallback,
             thumb_bmp: bitmap.clone(),
             in_memory_original: None,
         };
     };
 
-    let (tw, th) = fit_within_box(w, h, 256);
-    let thumb_raw = image::imageops::resize(&src_img, tw, th, FilterType::Triangle).into_raw();
-    let thumb_256 = Handle::from_rgba(tw, th, thumb_raw.clone());
+    let (mw, mh) = fit_within_box(w, h, 64);
+    let micro_raw = image::imageops::resize(&src_img, mw, mh, FilterType::Triangle).into_raw();
+    let micro_64 = Handle::from_rgba(mw, mh, micro_raw.clone());
     let thumb_bmp = RgbaBitmap {
-        width: tw,
-        height: th,
-        rgba: thumb_raw,
+        width: mw,
+        height: mh,
+        rgba: micro_raw,
+    };
+
+    let thumb_256 = if max_side <= 256 {
+        bitmap.to_handle_cloned()
+    } else {
+        let (tw, th) = fit_within_box(w, h, 256);
+        let thumb_raw = image::imageops::resize(&src_img, tw, th, FilterType::Triangle).into_raw();
+        Handle::from_rgba(tw, th, thumb_raw)
     };
 
     LodPyramid {
+        micro_64,
+        avg_rgb,
+        is_placeholder: false,
         thumb_256,
         thumb_bmp,
         in_memory_original: None,
@@ -735,8 +826,14 @@ mod tests {
             rgba: vec![180u8; 1200 * 800 * 4],
         };
         let lod = build_lod_pyramid(&large);
-        assert!(lod.thumb_bmp.width <= 256);
-        assert!(lod.thumb_bmp.height <= 256);
+        assert!(!lod.is_placeholder);
+        assert!(lod.thumb_bmp.width <= 64);
+        assert!(lod.thumb_bmp.height <= 64);
+        assert_eq!(lod.avg_rgb, [180, 180, 180]);
+
+        let ph = build_placeholder_lod();
+        assert!(ph.is_placeholder);
+        assert_eq!(ph.thumb_bmp.width, 1);
         assert!(lod.in_memory_original.is_none());
     }
 }

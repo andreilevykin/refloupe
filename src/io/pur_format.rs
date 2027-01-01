@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
+use std::fs::File;
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 use rayon::prelude::*;
 use rusqlite::types::ValueRef;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::canvas::annotations::{
     estimate_text_box_size, AnnotationColor, AnnotationItem, AnnotationKind, StrokeThickness,
@@ -29,16 +30,23 @@ use crate::io::dedup::{
     compute_blake3, compute_dct_phash, DedupFingerprint, DedupMode, DedupRegistry,
 };
 use crate::io::formats::{
-    build_lod_pyramid, decode_for_canvas_lod, decode_static_image, inspect_jpeg_stream, LodPyramid,
-    RgbaBitmap,
+    build_lod_pyramid, build_placeholder_lod, decode_for_canvas_lod, decode_static_image,
+    inspect_jpeg_stream, LodPyramid, RgbaBitmap,
 };
 use crate::io::project_rfb::{LoadedProjectScene, ProjectStorageMode};
-use crate::io::source::{register_embedded_asset, MediaSource};
+use crate::io::source::{
+    register_embedded_asset, register_pur2_sqlite_asset, MediaSource, Pur2SqliteBacking,
+};
 
 /// Сигнатура бинарного контейнера Legacy `.pur`, экспортируемого и читаемого `RefLoupe` с сохранением координат, масштаба, поворота и обрезки.
 const REFLOUPE_PUR_V1_MAGIC: &[u8; 8] = b"PUREREF1";
 /// Стандартный 16-байтовый заголовок базы данных SQLite 3 (используется контейнером PureRef 2.x).
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+/// Размер потокового буфера (1 МБ) для сборки базы PureRef 2.x с диска на диск без загрузки 9 ГБ в RAM.
+const PUR2_STREAM_COPY_CHUNK: usize = 1024 * 1024;
+/// Порог перехода сцены PureRef 2.x в мгновенный ленивый режим PureRef (серые прямоугольники -> фоновая подгрузка превью).
+const PUR2_LAZY_IMAGE_COUNT_THRESHOLD: usize = 64;
+const PUR2_LAZY_TOTAL_BYTES_THRESHOLD: u64 = 128 * 1024 * 1024;
 
 static PUR2_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -61,12 +69,22 @@ pub fn load_pur_scene_with_progress_blocking(
     path: &Path,
     tracker: Option<&ImportProgressTracker>,
 ) -> anyhow::Result<LoadedProjectScene> {
-    let raw = std::fs::read(path)?;
-    if raw.len() < 12 {
+    let file_len = std::fs::metadata(path)?.len();
+    if file_len < 12 {
         anyhow::bail!("Файл .pur пуст или повреждён");
     }
 
-    if raw.starts_with(REFLOUPE_PUR_V1_MAGIC) {
+    let mut head16 = [0u8; 16];
+    {
+        let mut f = File::open(path)?;
+        let n = f.read(&mut head16)?;
+        if n < 12 {
+            anyhow::bail!("Файл .pur пуст или повреждён");
+        }
+    }
+
+    if head16.starts_with(REFLOUPE_PUR_V1_MAGIC) {
+        let raw = std::fs::read(path)?;
         return load_structured_pur_v1(path, &raw, tracker);
     }
 
@@ -79,16 +97,27 @@ pub fn load_pur_scene_with_progress_blocking(
         t.set_phase(format!("Индексация «{}»...", fname), 0);
     }
 
-    // PureRef 2.x: встроенный контейнер SQLite 3 с вынесенным в хвост файла началом первой страницы
-    if let Some(sqlite_bytes) = reconstruct_pureref2_sqlite_bytes(&raw) {
-        if let Ok(scene) = load_pur2_sqlite_scene(fname, sqlite_bytes, tracker) {
-            return Ok(scene);
-        }
-        if tracker.map_or(false, |t| t.is_cancelled()) {
-            anyhow::bail!("Загрузка сцены .pur отменена пользователем");
+    // PureRef 2.x: потоковая сборка SQLite 3 с диска на диск (1 МБ буфер — ноль 9-ГБ буферов в RAM!)
+    if let Some(db_backing) = reconstruct_pureref2_sqlite_file_streaming(path, tracker)? {
+        match load_pur2_sqlite_scene_streaming(fname, db_backing, tracker) {
+            Ok(scene) => return Ok(scene),
+            Err(err) => {
+                if tracker.map_or(false, |t| t.is_cancelled()) {
+                    anyhow::bail!("Загрузка сцены .pur отменена пользователем");
+                }
+                if file_len > 512 * 1024 * 1024 {
+                    return Err(err);
+                }
+            }
         }
     }
 
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Загрузка сцены .pur отменена пользователем");
+    }
+
+    // Классический PureRef 1.x или нестандартный потоковый `.pur`
+    let raw = std::fs::read(path)?;
     let is_probable_pur2 = detect_pureref_v2_header(&raw);
     let extracted = extract_pur_scene_payload(&raw, is_probable_pur2);
     drop(raw);
@@ -275,6 +304,237 @@ impl Drop for TempSqliteGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+struct PartialFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl PartialFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(mut self) -> PathBuf {
+        self.armed = false;
+        self.path.clone()
+    }
+}
+
+impl Drop for PartialFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn validate_sqlite_header_100(hdr: &[u8]) -> Option<(u64, u64)> {
+    if hdr.len() < 100 || &hdr[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC {
+        return None;
+    }
+    let page_size_raw = u16::from_be_bytes([hdr[16], hdr[17]]);
+    let page_size = if page_size_raw == 1 {
+        65_536u64
+    } else {
+        page_size_raw as u64
+    };
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return None;
+    }
+    let page_count = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as u64;
+    Some((page_size, page_size.saturating_mul(page_count)))
+}
+
+/// Читает только первые 64 байта и хвост (до 256 КБ) файла `.pur` — без загрузки гигабайтов в RAM —
+/// и возвращает `(sql_off, tail_len, page_size, expected_db_size)`, если это контейнер PureRef 2.x (SQLite 3).
+fn probe_pureref2_sqlite_layout_from_file(
+    src: &mut File,
+    file_len: u64,
+) -> anyhow::Result<Option<(u64, u64, u64, u64)>> {
+    if file_len < 100 {
+        return Ok(None);
+    }
+
+    let mut head = [0u8; 100];
+    src.seek(SeekFrom::Start(0))?;
+    src.read_exact(&mut head)?;
+
+    if let Some((ps, exp)) = validate_sqlite_header_100(&head) {
+        return Ok(Some((0, file_len, ps, exp)));
+    }
+
+    let mut sql_off: Option<u64> = None;
+
+    // 1. Мгновенная O(1) проверка поля смещения u64_be в заголовке PureRef 2.x
+    let ver_len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    if (2..=32).contains(&ver_len) && ver_len % 2 == 0 && 4 + ver_len + 12 <= head.len() {
+        for off_pos in [4 + ver_len + 4, 4 + ver_len] {
+            if off_pos + 8 <= head.len() {
+                let cand = u64::from_be_bytes([
+                    head[off_pos],
+                    head[off_pos + 1],
+                    head[off_pos + 2],
+                    head[off_pos + 3],
+                    head[off_pos + 4],
+                    head[off_pos + 5],
+                    head[off_pos + 6],
+                    head[off_pos + 7],
+                ]);
+                if cand.saturating_add(100) <= file_len {
+                    let mut magic = [0u8; 16];
+                    src.seek(SeekFrom::Start(cand))?;
+                    if src.read_exact(&mut magic).is_ok() && &magic == SQLITE_HEADER_MAGIC {
+                        sql_off = Some(cand);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Резервный поиск сигнатуры `SQLite format 3 ` в последних 256 КБ файла
+    if sql_off.is_none() {
+        let tail_start = file_len.saturating_sub(256 * 1024);
+        let tail_read_len = (file_len - tail_start) as usize;
+        let mut tail_buf = vec![0u8; tail_read_len];
+        src.seek(SeekFrom::Start(tail_start))?;
+        src.read_exact(&mut tail_buf)?;
+        if let Some(rel) = tail_buf
+            .windows(SQLITE_HEADER_MAGIC.len())
+            .rposition(|w| w == SQLITE_HEADER_MAGIC)
+        {
+            sql_off = Some(tail_start + rel as u64);
+        }
+    }
+
+    let Some(off) = sql_off else {
+        return Ok(None);
+    };
+    if off.saturating_add(100) > file_len {
+        return Ok(None);
+    }
+
+    let mut sql_hdr = [0u8; 100];
+    src.seek(SeekFrom::Start(off))?;
+    src.read_exact(&mut sql_hdr)?;
+    let Some((page_size, expected_db_size)) = validate_sqlite_header_100(&sql_hdr) else {
+        return Ok(None);
+    };
+
+    let tail_len = file_len - off;
+    Ok(Some((off, tail_len, page_size, expected_db_size)))
+}
+
+fn copy_file_range_streaming(
+    src: &mut File,
+    start: u64,
+    mut remaining: u64,
+    dst: &mut BufWriter<File>,
+    buf: &mut [u8],
+    tracker: Option<&ImportProgressTracker>,
+    copied_bytes: &mut u64,
+    reported_mb: &mut u64,
+    report_progress: bool,
+) -> anyhow::Result<()> {
+    src.seek(SeekFrom::Start(start))?;
+    while remaining > 0 {
+        if tracker.map_or(false, |t| t.is_cancelled()) {
+            anyhow::bail!("Загрузка сцены .pur отменена пользователем");
+        }
+        let to_read = (remaining as usize).min(buf.len());
+        let n = src.read(&mut buf[..to_read])?;
+        if n == 0 {
+            anyhow::bail!("Неожиданный конец файла .pur при чтении SQLite-контейнера");
+        }
+        dst.write_all(&buf[..n])?;
+        remaining -= n as u64;
+        *copied_bytes += n as u64;
+
+        if report_progress {
+            if let Some(t) = tracker {
+                let now_mb = *copied_bytes / (1024 * 1024);
+                while *reported_mb < now_mb {
+                    t.inc();
+                    *reported_mb += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Потоково собирает базу SQLite 3 из файла PureRef 2.x чанками по 1 МБ прямо на диск (во временный кэш),
+/// расходуя ~2 МБ оперативной памяти даже на 9+ ГБ файлах `.pur`.
+pub fn reconstruct_pureref2_sqlite_file_streaming(
+    src_path: &Path,
+    tracker: Option<&ImportProgressTracker>,
+) -> anyhow::Result<Option<Arc<Pur2SqliteBacking>>> {
+    let mut src = File::open(src_path)?;
+    let file_len = src.metadata()?.len();
+    let Some((off, tail_len, page_size, expected_db_size)) =
+        probe_pureref2_sqlite_layout_from_file(&mut src, file_len)?
+    else {
+        return Ok(None);
+    };
+
+    let (ranges, total_copy_bytes): (Vec<(u64, u64)>, u64) = if off == 0 {
+        (vec![(0, file_len)], file_len)
+    } else if expected_db_size >= page_size && tail_len >= expected_db_size {
+        (vec![(off, expected_db_size)], expected_db_size)
+    } else if tail_len > 0 && tail_len <= off {
+        let mid_len = off - tail_len;
+        (vec![(off, tail_len), (tail_len, mid_len)], off)
+    } else {
+        return Ok(None);
+    };
+
+    let seq = PUR2_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = std::env::temp_dir().join(format!(
+        "refloupe_pur2_{}_{}.sqlite",
+        std::process::id(),
+        seq
+    ));
+    let guard = PartialFileGuard::new(temp_path.clone());
+
+    let report_progress = total_copy_bytes > 32 * 1024 * 1024;
+    if report_progress {
+        if let Some(t) = tracker {
+            let fname = src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("scene.pur");
+            let total_mb = (total_copy_bytes / (1024 * 1024)).max(1) as usize;
+            t.set_phase(format!("Подготовка базы «{}» (МБ)...", fname), total_mb);
+            t.total_bytes.store(total_copy_bytes, Ordering::Relaxed);
+        }
+    }
+
+    {
+        let out_file = File::create(&temp_path)?;
+        let mut dst = BufWriter::with_capacity(PUR2_STREAM_COPY_CHUNK, out_file);
+        let mut chunk_buf = vec![0u8; PUR2_STREAM_COPY_CHUNK];
+        let mut copied_bytes = 0u64;
+        let mut reported_mb = 0u64;
+
+        for (start, len) in ranges {
+            copy_file_range_streaming(
+                &mut src,
+                start,
+                len,
+                &mut dst,
+                &mut chunk_buf,
+                tracker,
+                &mut copied_bytes,
+                &mut reported_mb,
+                report_progress,
+            )?;
+        }
+        dst.flush()?;
+    }
+
+    let final_path = guard.disarm();
+    Ok(Some(Pur2SqliteBacking::new(final_path)))
 }
 
 /// В PureRef `2.x` основная часть файла — это база SQLite 3 (страницы по 4096 байт), у которой первые `L` байт
@@ -786,17 +1046,82 @@ fn extract_pur2_sqlite_blobs(sqlite_bytes: &[u8]) -> anyhow::Result<Vec<CarvedPu
     Ok(blobs)
 }
 
-fn load_pur2_sqlite_scene(
+fn ext_from_pur2_meta(
+    format_col: Option<&str>,
+    source: Option<&str>,
+    origin: Option<&str>,
+) -> &'static str {
+    if let Some(fmt) = format_col {
+        match fmt.trim().to_ascii_lowercase().as_str() {
+            "jpg" | "jpeg" | "jfif" => return "jpg",
+            "png" => return "png",
+            "webp" => return "webp",
+            "gif" => return "gif",
+            "bmp" => return "bmp",
+            "tif" | "tiff" => return "tif",
+            "avif" => return "avif",
+            "psd" => return "psd",
+            "svg" => return "svg",
+            "qoi" => return "qoi",
+            "tga" => return "tga",
+            _ => {}
+        }
+    }
+    for cand in [source, origin].into_iter().flatten() {
+        if let Some((_, ext)) = cand.rsplit_once('.') {
+            match ext.trim().to_ascii_lowercase().as_str() {
+                "jpg" | "jpeg" | "jfif" => return "jpg",
+                "png" => return "png",
+                "webp" => return "webp",
+                "gif" => return "gif",
+                "bmp" => return "bmp",
+                "tif" | "tiff" => return "tif",
+                "avif" => return "avif",
+                "psd" => return "psd",
+                "svg" => return "svg",
+                "qoi" => return "qoi",
+                "tga" => return "tga",
+                _ => {}
+            }
+        }
+    }
+    "jpg"
+}
+
+fn sql_table_has_column(conn: &Connection, table_name: &str, col_name: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{}\")", table_name)) else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return false;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        if let Ok(name) = row.get::<_, String>(1) {
+            if name.eq_ignore_ascii_case(col_name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Открывает сцену PureRef 2.x напрямую из дисковой базы SQLite 3 (`Pur2SqliteBacking`):
+/// - НЕ загружает гигабайты оригиналов в оперативную память (все карточки ссылаются на дисковый кэш `image_id`).
+/// - На крупных сценах (> 64 фото или > 128 МБ) мгновенно поднимает доску серыми прямоугольниками в точных
+///   координатах PureRef за миллисекунды, а затем фоновая очередь плавно заполняет видимую зону (`64 -> 256 -> 1024 -> 1:1`).
+fn load_pur2_sqlite_scene_streaming(
     fname: &str,
-    sqlite_bytes: Vec<u8>,
+    db_backing: Arc<Pur2SqliteBacking>,
     tracker: Option<&ImportProgressTracker>,
 ) -> anyhow::Result<LoadedProjectScene> {
-    struct RawImageRow {
+    struct MetaImageRow {
         img_id: i64,
         origin: Option<String>,
         source: Option<String>,
         ext: &'static str,
-        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        byte_len: u64,
     }
 
     struct PlacementRow {
@@ -806,7 +1131,7 @@ fn load_pur2_sqlite_scene(
         image_bounds: Option<(f64, f64, f64, f64)>,
     }
 
-    struct DecodedImageAsset {
+    struct PreparedImageAsset {
         media_source: MediaSource,
         orig_dims: (u32, u32),
         byte_len: u64,
@@ -814,10 +1139,11 @@ fn load_pur2_sqlite_scene(
         fp: DedupFingerprint,
     }
 
-    let (item_nodes, placements, raw_images, raw_notes) = {
-        let temp = TempSqliteGuard::from_bytes(&sqlite_bytes)?;
-        drop(sqlite_bytes);
-        let conn = Connection::open(&temp.path)?;
+    let (item_nodes, placements, meta_images, raw_notes) = {
+        let conn = Connection::open_with_flags(
+            db_backing.path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
 
         if !sql_table_exists(&conn, "images") {
             anyhow::bail!("В SQLite-базе .pur отсутствует таблица images");
@@ -880,11 +1206,17 @@ fn load_pur2_sqlite_scene(
         });
 
         let referenced_ids: HashSet<i64> = placements.iter().map(|p| p.image_id).collect();
+        let has_wh = sql_table_has_column(&conn, "images", "width")
+            && sql_table_has_column(&conn, "images", "height");
 
-        let mut images_vec: Vec<RawImageRow> = Vec::new();
+        let mut images_vec: Vec<MetaImageRow> = Vec::new();
         {
-            let mut stmt =
-                conn.prepare("SELECT id, origin, source, format, data FROM images ORDER BY id ASC")?;
+            let sql = if has_wh {
+                "SELECT id, origin, source, format, width, height, length(data) FROM images ORDER BY id ASC"
+            } else {
+                "SELECT id, origin, source, format, 0, 0, length(data) FROM images ORDER BY id ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let img_id: i64 = row.get(0)?;
@@ -894,19 +1226,21 @@ fn load_pur2_sqlite_scene(
                 let origin: Option<String> = row.get(1).ok();
                 let source: Option<String> = row.get(2).ok();
                 let fmt: Option<String> = row.get(3).ok();
-                let Some(data) = extract_qt_latin1_or_blob(row.get_ref(4)?) else {
-                    continue;
-                };
-                if data.len() < 16 {
+                let width: u32 = row.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u32;
+                let height: u32 = row.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0) as u32;
+                let byte_len: u64 = row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0) as u64;
+                if byte_len < 16 {
                     continue;
                 }
-                let ext = sniff_image_ext(&data, fmt.as_deref());
-                images_vec.push(RawImageRow {
+                let ext = ext_from_pur2_meta(fmt.as_deref(), source.as_deref(), origin.as_deref());
+                images_vec.push(MetaImageRow {
                     img_id,
                     origin,
                     source,
                     ext,
-                    data,
+                    width,
+                    height,
+                    byte_len,
                 });
             }
         }
@@ -932,48 +1266,109 @@ fn load_pur2_sqlite_scene(
         (nodes, placements, images_vec, notes_vec)
     };
 
-    if raw_images.is_empty() && raw_notes.is_empty() {
+    if meta_images.is_empty() && raw_notes.is_empty() {
         anyhow::bail!("В сцене PureRef 2.x не найдено встроенных изображений");
-    }
-
-    if let Some(t) = tracker {
-        t.set_phase(format!("Декодирование «{}»", fname), raw_images.len());
     }
 
     // Сопоставляем каждому `image_id` имя элемента со сцены на случай, если путь `source`/`origin` пуст
     let mut first_item_name_for_img: HashMap<i64, String> = HashMap::new();
+    let mut fallback_dims_from_bounds: HashMap<i64, (u32, u32)> = HashMap::new();
     for pl in &placements {
         if !first_item_name_for_img.contains_key(&pl.image_id) {
             if let Some(n) = item_nodes.get(&pl.item_id).and_then(|node| node.name.as_ref()) {
                 first_item_name_for_img.insert(pl.image_id, n.clone());
             }
         }
+        if !fallback_dims_from_bounds.contains_key(&pl.image_id) {
+            if let Some((bx0, by0, bx1, by1)) = pl.image_bounds {
+                let bw = (bx1 - bx0).abs().round().max(16.0) as u32;
+                let bh = (by1 - by0).abs().round().max(16.0) as u32;
+                fallback_dims_from_bounds.insert(pl.image_id, (bw, bh));
+            }
+        }
     }
 
-    // Параллельно декодируем уникальные оригиналы на всех ядрах CPU
-    let decoded_raw: Vec<
-        Option<(
-            i64,
-            String,
-            &'static str,
-            Vec<u8>,
-            (u32, u32),
-            Arc<LodPyramid>,
-            DedupFingerprint,
-        )>,
-    > = raw_images
-        .into_par_iter()
-        .enumerate()
-        .map(|(idx, row)| {
-            if tracker.map_or(false, |t| t.is_cancelled()) {
-                return None;
-            }
+    let total_image_bytes: u64 = meta_images
+        .iter()
+        .fold(0u64, |acc, m| acc.saturating_add(m.byte_len));
+    let use_lazy_placeholders = meta_images.len() > PUR2_LAZY_IMAGE_COUNT_THRESHOLD
+        || total_image_bytes > PUR2_LAZY_TOTAL_BYTES_THRESHOLD;
+
+    let mut dedup_registry = DedupRegistry::new();
+    let mut assets_by_id: HashMap<i64, PreparedImageAsset> = HashMap::with_capacity(meta_images.len());
+    let mut ordered_fallback_ids: Vec<i64> = Vec::with_capacity(meta_images.len());
+
+    if use_lazy_placeholders {
+        // Мгновенный режим PureRef для крупных досок (9 ГБ+ / сотни и тысячи картинок):
+        // все карточки создаются сразу серыми прямоугольниками с нулевым расходом RAM под оригиналы.
+        let shared_placeholder = Arc::new(build_placeholder_lod());
+        for (idx, row) in meta_images.into_iter().enumerate() {
             let item_name_hint = first_item_name_for_img.get(&row.img_id).map(|s| s.as_str());
-            let out = decode_for_canvas_lod(row.ext, &row.data)
-                .ok()
-                .map(|(orig_dims, scaled_bmp)| {
+            let label = clean_pur2_item_filename(
+                row.source.as_deref(),
+                row.origin.as_deref(),
+                item_name_hint,
+                idx,
+                row.ext,
+            );
+            let orig_dims = if row.width > 0 && row.height > 0 {
+                (row.width, row.height)
+            } else {
+                fallback_dims_from_bounds
+                    .get(&row.img_id)
+                    .copied()
+                    .unwrap_or((1024, 1024))
+            };
+            let media_source = register_pur2_sqlite_asset(
+                label,
+                row.ext.to_string(),
+                Arc::clone(&db_backing),
+                row.img_id,
+            );
+            ordered_fallback_ids.push(row.img_id);
+            assets_by_id.insert(
+                row.img_id,
+                PreparedImageAsset {
+                    media_source,
+                    orig_dims,
+                    byte_len: row.byte_len,
+                    lod: Arc::clone(&shared_placeholder),
+                    fp: DedupFingerprint::default(),
+                },
+            );
+        }
+    } else {
+        // Небольшие доски (<= 64 фото и <= 128 МБ): параллельно строим лёгкие `64/256 px` превью сразу,
+        // при этом оригиналы всё равно остаются на диске в `Pur2SqliteBacking` (0 МБ оригиналов в RAM!).
+        if let Some(t) = tracker {
+            t.set_phase(format!("Декодирование «{}»", fname), meta_images.len());
+        }
+
+        let decoded_raw: Vec<
+            Option<(
+                i64,
+                String,
+                &'static str,
+                u64,
+                (u32, u32),
+                Arc<LodPyramid>,
+                DedupFingerprint,
+            )>,
+        > = meta_images
+            .into_par_iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                if tracker.map_or(false, |t| t.is_cancelled()) {
+                    return None;
+                }
+                let item_name_hint = first_item_name_for_img.get(&row.img_id).map(|s| s.as_str());
+                let out = db_backing.read_image_blob(row.img_id).ok().and_then(|bytes| {
+                    let ext = sniff_image_ext(&bytes, Some(row.ext));
+                    let byte_len = bytes.len() as u64;
+                    let (orig_dims, scaled_bmp) = decode_for_canvas_lod(ext, &bytes).ok()?;
                     let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
-                    let exact_hash = Some(compute_blake3(&row.data));
+                    let exact_hash = Some(compute_blake3(&bytes));
+                    drop(bytes);
                     let ref_bmp = &lod.thumb_bmp;
                     let visual_phash = if ref_bmp.width > 0 && ref_bmp.height > 0 {
                         Some(compute_dct_phash(&ref_bmp.rgba, ref_bmp.width, ref_bmp.height))
@@ -989,45 +1384,46 @@ fn load_pur2_sqlite_scene(
                         row.origin.as_deref(),
                         item_name_hint,
                         idx,
-                        row.ext,
+                        ext,
                     );
-                    (row.img_id, label, row.ext, row.data, orig_dims, lod, fp)
+                    Some((row.img_id, label, ext, byte_len, orig_dims, lod, fp))
                 });
-            if let Some(t) = tracker {
-                t.inc();
-            }
-            out
-        })
-        .collect();
+                if let Some(t) = tracker {
+                    t.inc();
+                }
+                out
+            })
+            .collect();
 
-    if tracker.map_or(false, |t| t.is_cancelled()) {
-        anyhow::bail!("Загрузка сцены .pur отменена пользователем");
-    }
+        if tracker.map_or(false, |t| t.is_cancelled()) {
+            anyhow::bail!("Загрузка сцены .pur отменена пользователем");
+        }
 
-    let mut dedup_registry = DedupRegistry::new();
-    let mut assets_by_id: HashMap<i64, DecodedImageAsset> = HashMap::new();
-    let mut ordered_fallback_ids: Vec<i64> = Vec::new();
-
-    for entry in decoded_raw.into_iter().flatten() {
-        let (img_id, label, ext, img_bytes, orig_dims, lod, fp) = entry;
-        let byte_len = img_bytes.len() as u64;
-        dedup_registry.register_fingerprint(fp);
-        let media_source = register_embedded_asset(label, ext.to_string(), img_bytes);
-        ordered_fallback_ids.push(img_id);
-        assets_by_id.insert(
-            img_id,
-            DecodedImageAsset {
-                media_source,
-                orig_dims,
-                byte_len,
-                lod,
-                fp,
-            },
-        );
+        for entry in decoded_raw.into_iter().flatten() {
+            let (img_id, label, ext, byte_len, orig_dims, lod, fp) = entry;
+            dedup_registry.register_fingerprint(fp);
+            let media_source = register_pur2_sqlite_asset(
+                label,
+                ext.to_string(),
+                Arc::clone(&db_backing),
+                img_id,
+            );
+            ordered_fallback_ids.push(img_id);
+            assets_by_id.insert(
+                img_id,
+                PreparedImageAsset {
+                    media_source,
+                    orig_dims,
+                    byte_len,
+                    lod,
+                    fp,
+                },
+            );
+        }
     }
 
     if assets_by_id.is_empty() && raw_notes.is_empty() {
-        anyhow::bail!("Не удалось декодировать встроенные изображения из сцены PureRef 2.x");
+        anyhow::bail!("Не удалось загрузить встроенные изображения из сцены PureRef 2.x");
     }
 
     let mut items: Vec<CanvasItem> = Vec::new();
@@ -1156,7 +1552,7 @@ fn load_pur2_sqlite_scene(
             item.flip_y = flip_y;
             item.rotation_deg = rot_deg;
             item.dedup_fp = asset.fp;
-            if item.has_nondestructive_transform() {
+            if !item.lod.is_placeholder && item.has_nondestructive_transform() {
                 item.refresh_transform_cache(false);
             }
             items.push(item);
@@ -1225,7 +1621,13 @@ fn load_pur2_sqlite_scene(
 
     let (camera_offset, camera_zoom) = compute_initial_camera_for_scene(&items, &annotations);
 
-    let status_summary = if annotations.is_empty() {
+    let status_summary = if use_lazy_placeholders {
+        format!(
+            "Открыт «{}» [PureRef 2.x]: {} фото (фоновая подгрузка превью)",
+            fname,
+            items.len()
+        )
+    } else if annotations.is_empty() {
         format!(
             "Импортирован «{}» [PureRef 2.x]: {} фото (раскладка сохранена)",
             fname,
@@ -2468,7 +2870,6 @@ mod tests {
     use flate2::Compression;
     use image::codecs::jpeg::JpegEncoder;
     use rusqlite::params;
-    use std::io::Write;
 
     fn make_noisy_jpeg(w: u32, h: u32, seed: u32) -> Vec<u8> {
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
@@ -2789,5 +3190,110 @@ mod tests {
         assert_eq!(carved[0].data, img_a);
         assert_eq!(carved[1].ext, "jpg");
         assert_eq!(carved[1].data, img_b);
+    }
+
+    #[test]
+    fn test_pureref2_streaming_disk_reconstruct_and_lazy_placeholder_mode() {
+        let db_file = std::env::temp_dir().join("refloupe_pur21_lazy70_db.sqlite");
+        let pur_file = std::env::temp_dir().join("refloupe_pur21_lazy70.pur");
+        let _ = std::fs::remove_file(&db_file);
+        let _ = std::fs::remove_file(&pur_file);
+
+        let sample_jpg = make_noisy_jpeg(48, 32, 77);
+        let thumb_256 = make_small_png(32, 32, 120);
+        let count = 70i64; // > PUR2_LAZY_IMAGE_COUNT_THRESHOLD (64) -> мгновенный ленивый режим!
+
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size = 4096;
+                 CREATE TABLE metadata (id INTEGER PRIMARY KEY, application_version TEXT, thumbnail BLOB);
+                 CREATE TABLE images (id INTEGER PRIMARY KEY, source_type INTEGER, origin TEXT, source TEXT, format TEXT, checksum TEXT, data BLOB, width INTEGER, height INTEGER);
+                 CREATE TABLE items (parent INTEGER, id INTEGER PRIMARY KEY, name TEXT, transform BLOB, z REAL);
+                 CREATE TABLE items_images (image INTEGER, id INTEGER PRIMARY KEY, image_transform BLOB, image_bounds BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO metadata (id, application_version, thumbnail) VALUES (0, '2.1.6', ?1)",
+                params![thumb_256],
+            )
+            .unwrap();
+
+            for i in 0..count {
+                let name = format!("Shot ({})", i + 1);
+                let src_path = format!("C:/refs/{}.jpg", name);
+                conn.execute(
+                    "INSERT INTO images (id, source_type, origin, source, format, checksum, data, width, height)
+                     VALUES (?1, 1, ?2, ?2, 'JPG', 'chk', ?3, 48, 32)",
+                    params![i, src_path, sample_jpg],
+                )
+                .unwrap();
+                let t = make_qvariant_qtransform_latin1(2.0, 2.0, (i as f64) * 120.0, 100.0);
+                let ti = make_qvariant_qtransform_latin1(1.0, 1.0, -24.0, -16.0);
+                conn.execute(
+                    "INSERT INTO items (parent, id, name, transform, z) VALUES (-1, ?1, ?2, ?3, ?4)",
+                    params![i, name, t, (i + 1) as f64],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO items_images (image, id, image_transform, image_bounds) VALUES (?1, ?1, ?2, NULL)",
+                    params![i, ti],
+                )
+                .unwrap();
+            }
+        }
+
+        let sqlite_raw = std::fs::read(&db_file).unwrap();
+        let sql_len = sqlite_raw.len();
+        let mut pur_hdr = Vec::new();
+        pur_hdr.extend_from_slice(&6u32.to_be_bytes());
+        pur_hdr.extend_from_slice(&[0x00, b'2', 0x00, b'.', 0x00, b'1']);
+        pur_hdr.extend_from_slice(&0u32.to_be_bytes());
+        pur_hdr.extend_from_slice(&(sql_len as u64).to_be_bytes());
+        pur_hdr.extend_from_slice(&(thumb_256.len() as u32).to_be_bytes());
+        pur_hdr.extend_from_slice(&thumb_256);
+
+        let hdr_len = pur_hdr.len();
+        assert!(hdr_len < sql_len);
+        let mut swapped = Vec::with_capacity(sql_len + hdr_len);
+        swapped.extend_from_slice(&pur_hdr);
+        swapped.extend_from_slice(&sqlite_raw[hdr_len..sql_len]);
+        swapped.extend_from_slice(&sqlite_raw[..hdr_len]);
+        std::fs::write(&pur_file, &swapped).unwrap();
+
+        let scene = load_pur_scene_with_progress_blocking(&pur_file, None).unwrap();
+        assert_eq!(scene.items.len(), 70);
+        // Карточки открылись мгновенно в ленивом режиме (серые заглушки), но с точными размерами (48*2=96, 32*2=64)!
+        assert!(scene.items[0].lod.is_placeholder);
+        assert_eq!(scene.items[0].original_dims, (48, 32));
+        assert!((scene.items[0].size.x - 96.0).abs() < 0.5);
+        assert!((scene.items[0].size.y - 64.0).abs() < 0.5);
+
+        // По требованию оригинал читается с диска из реконструированной SQLite-базы байт-в-байт!
+        let fetched = scene.items[0].source.read_bytes().unwrap();
+        assert_eq!(fetched.as_slice(), sample_jpg.as_slice());
+
+        // Проверяем фоновый апгрейд серой заглушки через decode_lod_upgrade_blocking(InitialLod)
+        let req = crate::canvas::LodUpgradeRequest {
+            item_id: scene.items[0].id,
+            source: scene.items[0].source.clone(),
+            target: crate::canvas::item::LodUpgradeTarget::InitialLod,
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
+            crop_uv: [0.0, 0.0, 1.0, 1.0],
+            transform_key: scene.items[0].transform_key(),
+        };
+        let out = crate::canvas::importer::decode_lod_upgrade_blocking(req).unwrap();
+        match out {
+            crate::canvas::importer::LodUpgradeOutput::InitialLod { lod, orig_dims } => {
+                assert!(!lod.is_placeholder);
+                assert_eq!(orig_dims, (48, 32));
+            }
+            _ => panic!("Expected InitialLod output"),
+        }
+
+        let _ = std::fs::remove_file(&db_file);
+        let _ = std::fs::remove_file(&pur_file);
     }
 }

@@ -46,6 +46,14 @@ const COLOR_SNAP_ALIGN: Color = Color::from_rgb(0.96, 0.36, 0.62);
 const COLOR_SNAP_EQUAL_GAP: Color = Color::from_rgb(0.98, 0.68, 0.22);
 const COLOR_CROP_ACCENT: Color = Color::from_rgb(0.98, 0.76, 0.24);
 const COLOR_MISSING_WARN: Color = Color::from_rgb(0.96, 0.62, 0.04);
+/// Жёсткий потолок числа GPU-текстур, отправляемых в атлас `wgpu` за один кадр (защита от вылета на «Вписать» 9 ГБ+).
+const MAX_GPU_TEXTURES_PER_FRAME: usize = 240;
+/// Минимальный экранный размер стороны карточки (в px), ниже которого она рисуется лёгкой плашкой среднего тона без текстуры.
+const MIN_TEXTURE_SCREEN_SIDE_PX: f32 = 12.0;
+/// Максимальное число плоских цветных плашек на сверхмасштабном обзоре (чтобы 20 000+ фото держали 60 FPS).
+const MAX_FLAT_TILES_PER_FRAME: usize = 4_000;
+/// Порог массового выделения (`Ctrl+A`), после которого вместо тысяч отдельных рамок рисуется одна общая рамка группы.
+const MASS_SELECTION_GROUP_BOX_THRESHOLD: usize = 150;
 
 /// Живой предпросмотр рисуемой пометки или рамки выделения для верхнего HUD-слоя поверх фотографий.
 #[derive(Debug, Clone)]
@@ -103,7 +111,7 @@ pub fn classify_wheel_gesture(
                 dom / WHEEL_LINE_TO_PX
             }
         };
-        return if steps.abs() < 1e-4 {
+        return if !steps.is_finite() || steps.abs() < 1e-6 {
             WheelGesture::Ignore
         } else {
             WheelGesture::Zoom {
@@ -115,18 +123,18 @@ pub fn classify_wheel_gesture(
     if modifiers.shift() {
         let dx = match delta {
             mouse::ScrollDelta::Lines { x, y } => {
-                let horiz = if x.abs() > 1e-3 { x } else { y };
+                let horiz = if x.abs() > 1e-4 { x } else { y };
                 horiz * WHEEL_LINE_TO_PX
             }
             mouse::ScrollDelta::Pixels { x, y } => {
-                if x.abs() > 0.05 {
+                if x.abs() > 1e-3 {
                     x
                 } else {
                     y
                 }
             }
         };
-        return if dx.abs() < 0.05 {
+        return if !dx.is_finite() || dx.abs() < 1e-3 {
             WheelGesture::Ignore
         } else {
             WheelGesture::Pan {
@@ -140,7 +148,7 @@ pub fn classify_wheel_gesture(
             mouse::ScrollDelta::Lines { y, .. } => y * WHEEL_LINE_TO_PX,
             mouse::ScrollDelta::Pixels { y, .. } => y,
         };
-        return if dy.abs() < 0.05 {
+        return if !dy.is_finite() || dy.abs() < 1e-3 {
             WheelGesture::Ignore
         } else {
             WheelGesture::Pan {
@@ -151,11 +159,11 @@ pub fn classify_wheel_gesture(
 
     match delta {
         mouse::ScrollDelta::Lines { x, y } => {
-            if y.abs() >= 1e-4 {
+            if y.is_finite() && y.abs() >= 1e-5 {
                 WheelGesture::Zoom {
                     steps: y.clamp(-6.0, 6.0),
                 }
-            } else if x.abs() > 1e-3 {
+            } else if x.is_finite() && x.abs() >= 1e-4 {
                 WheelGesture::Pan {
                     delta_screen: Vec2::new(x * WHEEL_LINE_TO_PX, 0.0),
                 }
@@ -164,12 +172,12 @@ pub fn classify_wheel_gesture(
             }
         }
         mouse::ScrollDelta::Pixels { x, y } => {
-            let steps = y / WHEEL_LINE_TO_PX;
-            if steps.abs() >= 1e-4 {
+            if y.is_finite() && y.abs() >= 1e-4 {
+                let steps = y / WHEEL_LINE_TO_PX;
                 WheelGesture::Zoom {
                     steps: steps.clamp(-6.0, 6.0),
                 }
-            } else if x.abs() >= 0.5 {
+            } else if x.is_finite() && x.abs() >= 0.05 {
                 WheelGesture::Pan {
                     delta_screen: Vec2::new(x, 0.0),
                 }
@@ -585,14 +593,28 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
     }
 
     fn hit_test_resize_handle(&self, screen_pt: Vec2) -> Option<(&CanvasItem, ResizeCorner)> {
-        if self.active_crop_id.is_some() {
+        if self.active_crop_id.is_some()
+            || self.selected.is_empty()
+            || self.selected.len() > MASS_SELECTION_GROUP_BOX_THRESHOLD
+        {
             return None;
         }
         let hit_radius = HANDLE_RADIUS_PX + 4.5;
         let mut selected_items: Vec<&CanvasItem> = self
             .items
             .iter()
-            .filter(|it| self.selected.contains(&it.id))
+            .filter(|it| {
+                if !self.selected.contains(&it.id) {
+                    return false;
+                }
+                let rect = self.camera.world_rect_to_screen(it.position, it.size);
+                rect.width >= 20.0
+                    && rect.height >= 20.0
+                    && screen_pt.x >= rect.x - hit_radius
+                    && screen_pt.x <= rect.x + rect.width + hit_radius
+                    && screen_pt.y >= rect.y - hit_radius
+                    && screen_pt.y <= rect.y + rect.height + hit_radius
+            })
             .collect();
         selected_items.sort_by_key(|it| std::cmp::Reverse(it.z_index));
 
@@ -697,31 +719,8 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
             }
 
             Event::Mouse(mouse_event) => match mouse_event {
-                mouse::Event::WheelScrolled { delta } => {
-                    let Some(pos) = cursor.position_in(bounds) else {
-                        return (canvas::event::Status::Ignored, None);
-                    };
-
-                    match classify_wheel_gesture(delta, state.modifiers) {
-                        WheelGesture::Ignore => (canvas::event::Status::Ignored, None),
-                        WheelGesture::Zoom { steps } => {
-                            let msg = (self.map_msg)(CanvasWidgetEvent::WheelZoom {
-                                cursor_screen: Vec2::new(pos.x, pos.y),
-                                steps,
-                                viewport_size: vp_size,
-                            });
-                            (canvas::event::Status::Captured, Some(msg))
-                        }
-                        WheelGesture::Pan { delta_screen } => {
-                            let msg = (self.map_msg)(CanvasWidgetEvent::Pan {
-                                delta_screen,
-                                viewport_size: vp_size,
-                            });
-                            (canvas::event::Status::Captured, Some(msg))
-                        }
-                    }
-                }
-
+                // Прокрутка тачпада и колеса маршрутизируется глобально на уровне окна в `app.rs`
+                // (`Message::GlobalWheelScrolled`), чтобы вложенные слои `Stack` / `hud_overlay` никогда не теряли курсор.
                 mouse::Event::ButtonPressed(mouse::Button::Middle) => {
                     if let Some(pos) = cursor.position_in(bounds) {
                         state.drag = DragState::Panning { last_screen: pos };
@@ -1674,10 +1673,49 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
             visible_items.sort_by_key(|item| item.z_index);
         }
 
-        // На обзорном кадре с 250+ видимыми карточками пропускаем лишнюю тесселяцию скрытых фоновых прямоугольников
-        let draw_card_backdrops = visible_items.len() <= 250;
+        // 3. Бюджет GPU-текстур за кадр (защита атласа DirectX 12 / wgpu при «Вписать» на 1 000–10 000+ фото):
+        // если на экране видно > 240 карточек, текстуры получают самые крупные и ближние к центру (и выделенные),
+        // а мелкие (< 12 px) и периферийные рисуются мгновенными плашками среднего тона фото без расхода VRAM.
+        let vp_center_scr = Vec2::new(bounds.width * 0.5, bounds.height * 0.5);
+        let textured_ids: Option<HashSet<CanvasItemId>> =
+            if visible_items.len() > MAX_GPU_TEXTURES_PER_FRAME {
+                let mut ranked: Vec<(CanvasItemId, bool, f32)> =
+                    Vec::with_capacity(visible_items.len());
+                for item in &visible_items {
+                    if item.lod.is_placeholder && item.thumb_256.is_none() {
+                        continue;
+                    }
+                    let rect = self.camera.world_rect_to_screen(item.position, item.size);
+                    let max_side = rect.width.max(rect.height);
+                    if max_side < MIN_TEXTURE_SCREEN_SIDE_PX {
+                        continue;
+                    }
+                    let center = Vec2::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
+                    let dist_sq = (center - vp_center_scr).length_squared();
+                    // Приоритет: крупные карточки ближе к центру экрана
+                    let score = (max_side * max_side) / (1.0 + dist_sq * 0.00025);
+                    let pinned =
+                        Some(item.id) == self.active_crop_id || self.selected.contains(&item.id);
+                    ranked.push((item.id, pinned, score));
+                }
+                if ranked.len() > MAX_GPU_TEXTURES_PER_FRAME {
+                    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
+                    ranked.truncate(MAX_GPU_TEXTURES_PER_FRAME);
+                }
+                Some(ranked.into_iter().map(|(id, _, _)| id).collect())
+            } else {
+                None
+            };
 
-        // 3. Отрисовка ТОЛЬКО растровых текстур фотографий (весь векторный HUD вынесен во второй слой Stack поверх фото!)
+        let draw_card_backdrops = visible_items.len() <= MAX_GPU_TEXTURES_PER_FRAME;
+        let min_flat_side = if visible_items.len() > MAX_FLAT_TILES_PER_FRAME {
+            2.5
+        } else {
+            1.0
+        };
+        let mut flat_drawn = 0usize;
+
+        // 4. Отрисовка фотографий по 5-ступенчатой лестнице PureRef (весь векторный HUD вынесен во второй слой Stack!)
         for item in &visible_items {
             if Some(item.id) == self.active_crop_id {
                 let uncropped_origin = item.uncropped_world_origin();
@@ -1695,7 +1733,35 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
             }
 
             let screen_rect = self.camera.world_rect_to_screen(item.position, item.size);
-            if screen_rect.width < 1.0 || screen_rect.height < 1.0 {
+            let max_side = screen_rect.width.max(screen_rect.height);
+            if screen_rect.width < min_flat_side || screen_rect.height < min_flat_side {
+                continue;
+            }
+
+            let is_placeholder = item.lod.is_placeholder && item.thumb_256.is_none();
+            let allow_texture = !is_placeholder
+                && max_side >= MIN_TEXTURE_SCREEN_SIDE_PX
+                && textured_ids
+                    .as_ref()
+                    .map_or(true, |set| set.contains(&item.id));
+
+            if !allow_texture {
+                if flat_drawn < MAX_FLAT_TILES_PER_FRAME {
+                    let tile = Path::rectangle(
+                        Point::new(screen_rect.x, screen_rect.y),
+                        Size::new(screen_rect.width, screen_rect.height),
+                    );
+                    frame.fill(&tile, item.placeholder_color(is_light));
+                    if is_placeholder && max_side >= 28.0 {
+                        let outline = if is_light {
+                            Color::from_rgba(0.0, 0.0, 0.0, 0.12)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                        };
+                        frame.stroke(&tile, Stroke::default().with_color(outline).with_width(1.0));
+                    }
+                    flat_drawn += 1;
+                }
                 continue;
             }
 
@@ -2005,36 +2071,77 @@ impl<'a, Message> canvas::Program<Message> for CanvasHudOverlayWidget<'a> {
         }
 
         // 6. Синие рамки выделения и угловые маркеры ресайза фотографий (СТРОГО ПОВЕРХ ВСЕХ ФОТО!)
-        if self.active_crop_id.is_none() {
-            for item in self.items {
-                if !self.selected.contains(&item.id) || !item.intersects_rect(vis_min, vis_max) {
-                    continue;
+        // При массовом выделении (`Ctrl+A` на > 150 фото) рисуем одну общую рамку группы как в PureRef,
+        // не перегружая видеокарту тысячами мелких векторных путей и угловых точек.
+        if self.active_crop_id.is_none() && !self.selected.is_empty() {
+            if self.selected.len() > MASS_SELECTION_GROUP_BOX_THRESHOLD {
+                let mut g_min = Vec2::splat(f32::INFINITY);
+                let mut g_max = Vec2::splat(f32::NEG_INFINITY);
+                let mut any = false;
+                for item in self.items {
+                    if self.selected.contains(&item.id) {
+                        let (imin, imax) = item.aabb();
+                        g_min = g_min.min(imin);
+                        g_max = g_max.max(imax);
+                        any = true;
+                    }
                 }
-                let screen_rect = self.camera.world_rect_to_screen(item.position, item.size);
-                if screen_rect.width < 1.0 || screen_rect.height < 1.0 {
-                    continue;
+                if any {
+                    let group_rect = self.camera.world_rect_to_screen(g_min, g_max - g_min);
+                    let gx = group_rect.x.max(-4.0);
+                    let gy = group_rect.y.max(-4.0);
+                    let gx2 = (group_rect.x + group_rect.width).min(bounds.width + 4.0);
+                    let gy2 = (group_rect.y + group_rect.height).min(bounds.height + 4.0);
+                    if gx2 > gx + 2.0 && gy2 > gy + 2.0 {
+                        let box_path = Path::rectangle(
+                            Point::new(gx, gy),
+                            Size::new(gx2 - gx, gy2 - gy),
+                        );
+                        frame.fill(&box_path, Color::from_rgba(0.298, 0.545, 0.961, 0.08));
+                        frame.stroke(
+                            &box_path,
+                            Stroke::default().with_color(ACCENT_PRIMARY).with_width(2.0),
+                        );
+                    }
                 }
+            } else {
+                let show_corner_handles = self.selected.len() <= 16;
+                for item in self.items {
+                    if !self.selected.contains(&item.id) || !item.intersects_rect(vis_min, vis_max)
+                    {
+                        continue;
+                    }
+                    let screen_rect = self.camera.world_rect_to_screen(item.position, item.size);
+                    if screen_rect.width < 1.0 || screen_rect.height < 1.0 {
+                        continue;
+                    }
 
-                let sel_border = Path::rectangle(
-                    Point::new(screen_rect.x, screen_rect.y),
-                    Size::new(screen_rect.width, screen_rect.height),
-                );
-                frame.stroke(
-                    &sel_border,
-                    Stroke::default().with_color(ACCENT_PRIMARY).with_width(2.0),
-                );
+                    let sel_border = Path::rectangle(
+                        Point::new(screen_rect.x, screen_rect.y),
+                        Size::new(screen_rect.width, screen_rect.height),
+                    );
+                    frame.stroke(
+                        &sel_border,
+                        Stroke::default().with_color(ACCENT_PRIMARY).with_width(2.0),
+                    );
 
-                let corners = [
-                    Point::new(screen_rect.x, screen_rect.y),
-                    Point::new(screen_rect.x + screen_rect.width, screen_rect.y),
-                    Point::new(screen_rect.x, screen_rect.y + screen_rect.height),
-                    Point::new(
-                        screen_rect.x + screen_rect.width,
-                        screen_rect.y + screen_rect.height,
-                    ),
-                ];
-                for c in corners {
-                    draw_resize_dot(&mut frame, c);
+                    if show_corner_handles
+                        && screen_rect.width >= 24.0
+                        && screen_rect.height >= 24.0
+                    {
+                        let corners = [
+                            Point::new(screen_rect.x, screen_rect.y),
+                            Point::new(screen_rect.x + screen_rect.width, screen_rect.y),
+                            Point::new(screen_rect.x, screen_rect.y + screen_rect.height),
+                            Point::new(
+                                screen_rect.x + screen_rect.width,
+                                screen_rect.y + screen_rect.height,
+                            ),
+                        ];
+                        for c in corners {
+                            draw_resize_dot(&mut frame, c);
+                        }
+                    }
                 }
             }
 
@@ -2838,21 +2945,39 @@ fn draw_magnetic_guides(
 }
 
 fn draw_subtle_dot_grid(frame: &mut Frame, size: Size, camera: &CanvasCamera, is_light: bool) {
+    if !camera.zoom.is_finite() || camera.zoom <= 1e-6 || size.width < 4.0 || size.height < 4.0 {
+        return;
+    }
+
     let mut step_world = 120.0f32;
-    while step_world * camera.zoom < 36.0 {
+    for _ in 0..32 {
+        if step_world * camera.zoom >= 36.0 {
+            break;
+        }
         step_world *= 2.0;
     }
-    while step_world * camera.zoom > 180.0 {
+    for _ in 0..32 {
+        if step_world * camera.zoom <= 180.0 {
+            break;
+        }
         step_world *= 0.5;
+    }
+    if !step_world.is_finite() || step_world <= 1e-3 {
+        return;
     }
 
     let (vis_min, vis_max) = camera.visible_world_bounds();
+    if !vis_min.is_finite() || !vis_max.is_finite() {
+        return;
+    }
     let start_x = (vis_min.x / step_world).floor() as i64;
     let end_x = (vis_max.x / step_world).ceil() as i64;
     let start_y = (vis_min.y / step_world).floor() as i64;
     let end_y = (vis_max.y / step_world).ceil() as i64;
 
-    if (end_x - start_x) * (end_y - start_y) > 2500 {
+    let count_x = end_x.saturating_sub(start_x).saturating_add(1).max(0);
+    let count_y = end_y.saturating_sub(start_y).saturating_add(1).max(0);
+    if count_x.saturating_mul(count_y) > 2500 {
         return;
     }
 
@@ -2934,6 +3059,16 @@ mod tests {
                 delta_screen: Vec2::new(-WHEEL_LINE_TO_PX, 0.0)
             }
         );
+
+        // 7. Сверхмалые дробные микро-шаги Windows Precision Touchpad не отбрасываются
+        assert!(matches!(
+            classify_wheel_gesture(mouse::ScrollDelta::Pixels { x: 0.0, y: 0.002 }, Modifiers::empty()),
+            WheelGesture::Zoom { steps } if steps > 0.0
+        ));
+        assert!(matches!(
+            classify_wheel_gesture(mouse::ScrollDelta::Lines { x: 0.0, y: -0.001 }, Modifiers::CTRL),
+            WheelGesture::Zoom { steps } if steps < 0.0
+        ));
     }
 
     #[test]

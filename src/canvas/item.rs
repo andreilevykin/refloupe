@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use glam::Vec2;
 use iced::widget::image::Handle;
+use iced::Color;
 
 use crate::canvas::transform::{
     apply_nondestructive_transform, normalize_degrees, sanitize_crop_uv, snap_angle_degrees,
@@ -16,6 +17,8 @@ pub type CanvasItemId = u64;
 /// Уровень детализации текстуры, запрашиваемый асинхронно по бюджету VRAM для видимых карточек.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LodUpgradeTarget {
+    /// Первичная фоновая подгрузка базовой пирамиды (`64 px` + `avg_rgb` + `256 px`) для ленивой серой заглушки (как в PureRef).
+    InitialLod,
     /// Чёткое превью `<= 1024 px` для обычной карточки.
     Preview1024,
     /// Чёткое превью `<= 1024 px` с применённым `Crop / Rotate / Flip`.
@@ -53,8 +56,12 @@ pub struct CanvasItem {
     pub missing_source: bool,
     /// Кэшированный отпечаток (`BLAKE3` + `pHash`) для мгновенной работы анти-дублей без чтения диска.
     pub dedup_fp: DedupFingerprint,
-    /// Постоянный лёгкий базовый уровень (`256 px`).
+    /// Постоянный сверхлёгкий базовый уровень (`avg_rgb` + `64 px` + `thumb_bmp`).
     pub lod: Arc<LodPyramid>,
+    /// Динамическая текстура `<= 256 px` — заполняется фоновой подгрузкой для ленивых карточек (например, 9 ГБ `.pur`) и выгружается при отдалении.
+    pub thumb_256: Option<Handle>,
+    pub thumb_256_loading: bool,
+    pub initial_lod_failed: bool,
     /// Кэш производных GPU-текстур для трансформированных карточек.
     pub derived_cache: DerivedTransformCache,
     /// Среднее превью `<= 1024 px` — подгружается по требованию только для видимых на экране карточек.
@@ -93,6 +100,9 @@ impl CanvasItem {
             missing_source: false,
             dedup_fp: DedupFingerprint::default(),
             lod,
+            thumb_256: None,
+            thumb_256_loading: false,
+            initial_lod_failed: false,
             derived_cache: DerivedTransformCache::default(),
             preview_1024: None,
             preview_1024_loading: false,
@@ -296,12 +306,47 @@ impl CanvasItem {
         self.derived_cache.clear();
     }
 
-    /// Выбирает оптимальный уровень текстуры (`256px` / `1024px` / `Оригинал` либо производный трансформированный буфер)
+    /// Возвращает спокойный серый цвет заглушки (пока карточка ещё не декодирована)
+    /// либо средний цветовой тон фото для мгновенной заливки на дальнем обзоре без расхода VRAM.
+    pub fn placeholder_color(&self, is_light: bool) -> Color {
+        if self.lod.is_placeholder {
+            if is_light {
+                Color::from_rgb8(0xD2, 0xD6, 0xDF)
+            } else {
+                Color::from_rgb8(0x28, 0x2A, 0x32)
+            }
+        } else {
+            let [r, g, b] = self.lod.avg_rgb;
+            Color::from_rgb8(r, g, b)
+        }
+    }
+
+    /// Возвращает лучшую доступную текстуру уровня `256 px` (динамическую или базовую из `LodPyramid`).
+    pub fn active_thumb_256_handle(&self) -> &Handle {
+        self.thumb_256.as_ref().unwrap_or(&self.lod.thumb_256)
+    }
+
+    /// Выбирает оптимальный уровень текстуры по 5-ступенчатой лестнице PureRef
+    /// (`64 px` / `256 px` / `1024 px` / `Оригинал 1:1`, либо производный трансформированный буфер)
     /// и подсказывает, нужно ли догрузить более чёткий уровень для этой видимой карточки.
+    pub fn needs_initial_lod(&self) -> bool {
+        self.lod.is_placeholder
+            && !self.thumb_256_loading
+            && !self.initial_lod_failed
+            && !self.missing_source
+            && !matches!(self.source, MediaSource::Clipboard { .. })
+    }
+
     pub fn select_best_handle(&self, camera_zoom: f32) -> (&Handle, Option<LodUpgradeTarget>) {
+        if self.lod.is_placeholder {
+            let upgrade = self.needs_initial_lod().then_some(LodUpgradeTarget::InitialLod);
+            return (&self.lod.micro_64, upgrade);
+        }
+
         let screen_max_side = self.size.x.max(self.size.y) * camera_zoom;
         let orig_max = self.original_dims.0.max(self.original_dims.1);
         let is_clipboard = matches!(self.source, MediaSource::Clipboard { .. });
+        let thumb256 = self.active_thumb_256_handle();
 
         if self.has_nondestructive_transform() {
             let key = self.transform_key();
@@ -324,13 +369,23 @@ impl CanvasItem {
             if let Some((_, ref h)) = self.derived_cache.thumb_entry {
                 return (h, upgrade);
             }
-            return (&self.lod.thumb_256, upgrade);
+            if screen_max_side <= 68.0 {
+                return (&self.lod.micro_64, upgrade);
+            }
+            return (thumb256, upgrade);
         }
 
+        // Ступень 2 (12..=68 px на экране): микро-превью 64 px (~16 КБ VRAM — в 16× легче 256 px!)
+        if screen_max_side <= 68.0 {
+            return (&self.lod.micro_64, None);
+        }
+
+        // Ступень 3 (68..=270 px на экране): базовое превью 256 px
         if screen_max_side <= 270.0 {
-            return (&self.lod.thumb_256, None);
+            return (thumb256, None);
         }
 
+        // Ступень 4 (270..=1150 px на экране): чёткое превью 1024 px по бюджету VRAM
         if screen_max_side <= 1150.0 {
             if let Some(ref prev) = self.preview_1024 {
                 return (prev, None);
@@ -340,16 +395,17 @@ impl CanvasItem {
                 && !self.preview_1024_loading
                 && !is_clipboard;
             return (
-                &self.lod.thumb_256,
+                thumb256,
                 can_upgrade_prev.then_some(LodUpgradeTarget::Preview1024),
             );
         }
 
+        // Ступень 5 (> 1150 px на экране): оригинал 1:1
         if let Some(ref full) = self.full_res {
             return (full, None);
         }
 
-        let fallback = self.preview_1024.as_ref().unwrap_or(&self.lod.thumb_256);
+        let fallback = self.preview_1024.as_ref().unwrap_or(thumb256);
         if orig_max > 1024 && !self.missing_source && !self.full_res_loading && !is_clipboard {
             return (fallback, Some(LodUpgradeTarget::FullRes));
         }
@@ -370,7 +426,7 @@ impl CanvasItem {
         self.full_res
             .as_ref()
             .or(self.preview_1024.as_ref())
-            .unwrap_or(&self.lod.thumb_256)
+            .unwrap_or_else(|| self.active_thumb_256_handle())
     }
 
     pub fn prefers_nearest_filter(&self, camera_zoom: f32) -> bool {

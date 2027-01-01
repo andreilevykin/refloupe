@@ -5,7 +5,21 @@ use crate::canvas::annotations::{AnnotationId, AnnotationItem};
 use crate::canvas::item::{CanvasItem, CanvasItemId};
 use crate::io::dedup::DedupRegistry;
 
-const MAX_UNDO_STEPS: usize = 40;
+const MAX_UNDO_STEPS_SMALL: usize = 40;
+const MAX_UNDO_STEPS_MEDIUM: usize = 20;
+const MAX_UNDO_STEPS_LARGE: usize = 12;
+
+/// Адаптивная глубина истории `Ctrl+Z`: на обычной доске держит 40 шагов,
+/// а на гигантских сценах (> 1 500 карточек) бережёт оперативную память (12 шагов).
+pub fn max_undo_steps_for_count(item_count: usize) -> usize {
+    if item_count > 1_500 {
+        MAX_UNDO_STEPS_LARGE
+    } else if item_count > 500 {
+        MAX_UNDO_STEPS_MEDIUM
+    } else {
+        MAX_UNDO_STEPS_SMALL
+    }
+}
 
 /// Снимок состояния сцены холста (фотографии + весь слой пометок Miro + реестр анти-дублей).
 /// Благодаря `Arc<LodPyramid>` внутри `CanvasItem` клонирование снимка копирует только координаты и счётчики ссылок,
@@ -30,7 +44,9 @@ impl CanvasSnapshot {
         let mut lightweight_items = Vec::with_capacity(items.len());
         for item in items {
             let mut cloned = item.clone();
-            // Не удерживаем в истории Undo/Redo временные GPU-текстуры 1024px / full-res / derived
+            // Не удерживаем в истории Undo/Redo временные GPU-текстуры 256px / 1024px / full-res / derived
+            cloned.thumb_256 = None;
+            cloned.thumb_256_loading = false;
             cloned.preview_1024 = None;
             cloned.preview_1024_loading = false;
             cloned.full_res = None;
@@ -68,7 +84,8 @@ impl HistoryStack {
         selected_annotations: &HashSet<AnnotationId>,
         dedup_registry: &Arc<DedupRegistry>,
     ) {
-        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+        let cap = max_undo_steps_for_count(items.len());
+        while self.undo_stack.len() >= cap {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(CanvasSnapshot::capture(
@@ -109,7 +126,8 @@ impl HistoryStack {
         current_dedup_registry: &Arc<DedupRegistry>,
     ) -> Option<CanvasSnapshot> {
         let next = self.redo_stack.pop()?;
-        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+        let cap = max_undo_steps_for_count(current_items.len());
+        while self.undo_stack.len() >= cap {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(CanvasSnapshot::capture(
@@ -202,5 +220,12 @@ mod tests {
             .unwrap();
         items = redone.items;
         assert!((items[0].rotation_deg - 90.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_adaptive_undo_depth_scales_down_for_huge_scenes() {
+        assert_eq!(max_undo_steps_for_count(100), 40);
+        assert_eq!(max_undo_steps_for_count(800), 20);
+        assert_eq!(max_undo_steps_for_count(3000), 12);
     }
 }

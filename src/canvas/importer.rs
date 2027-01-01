@@ -1082,15 +1082,32 @@ pub fn import_clipboard_to_canvas_blocking(
     Ok((Some(asset), false, registry))
 }
 
-/// Подгружает по требованию текстуру нужного уровня детализации (`Preview1024`, трансформированный `Preview1024`
-/// или полный оригинал `FullRes`) строго для видимых на экране карточек.
-pub fn decode_lod_upgrade_blocking(req: LodUpgradeRequest) -> anyhow::Result<Handle> {
+/// Результат фоновой догрузки уровня детализации для карточки холста.
+#[derive(Debug, Clone)]
+pub enum LodUpgradeOutput {
+    /// Готовая базовая пирамида (`64 px` + `avg_rgb` + `256 px`) для ленивой серой карточки.
+    InitialLod {
+        lod: Arc<LodPyramid>,
+        orig_dims: (u32, u32),
+    },
+    /// Готовая GPU-текстура для ступеней `1024 px`, трансформированного `1024 px` или оригинала `1:1`.
+    Texture(Handle),
+}
+
+/// Подгружает по требованию базовую пирамиду `InitialLod` (`64 px` + `256 px`) либо текстуру `Preview1024` / `FullRes`
+/// строго для видимых (или ближайших в очереди) карточек.
+pub fn decode_lod_upgrade_blocking(req: LodUpgradeRequest) -> anyhow::Result<LodUpgradeOutput> {
     let bytes = req.source.read_bytes()?;
     let ext = req.source.extension_lower();
     match req.target {
+        LodUpgradeTarget::InitialLod => {
+            let (orig_dims, bmp) = decode_for_canvas_lod(&ext, &bytes)?;
+            let lod = Arc::new(build_lod_pyramid(&bmp));
+            Ok(LodUpgradeOutput::InitialLod { lod, orig_dims })
+        }
         LodUpgradeTarget::Preview1024 => {
             let (_, bmp) = decode_for_canvas_lod_max(&ext, &bytes, 1024)?;
-            Ok(bmp.into_handle())
+            Ok(LodUpgradeOutput::Texture(bmp.into_handle()))
         }
         LodUpgradeTarget::TransformedPreview1024 => {
             let (_, bmp) = decode_for_canvas_lod_max(&ext, &bytes, 1024)?;
@@ -1101,11 +1118,11 @@ pub fn decode_lod_upgrade_blocking(req: LodUpgradeRequest) -> anyhow::Result<Han
                 req.flip_y,
                 req.rotation_deg,
             );
-            Ok(transformed.into_handle())
+            Ok(LodUpgradeOutput::Texture(transformed.into_handle()))
         }
         LodUpgradeTarget::FullRes => {
             let bmp = decode_static_image(&ext, &bytes)?;
-            Ok(bmp.into_handle())
+            Ok(LodUpgradeOutput::Texture(bmp.into_handle()))
         }
     }
 }

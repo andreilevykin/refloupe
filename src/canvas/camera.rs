@@ -1,7 +1,7 @@
 use glam::Vec2;
 use iced::Rectangle;
 
-pub const MIN_CANVAS_ZOOM: f32 = 0.02;
+pub const MIN_CANVAS_ZOOM: f32 = 0.001;
 pub const MAX_CANVAS_ZOOM: f32 = 32.0;
 const CANVAS_ZOOM_STEP: f32 = 1.15;
 
@@ -98,18 +98,29 @@ impl CanvasCamera {
         self.offset += screen_delta;
     }
 
-    /// Вписывает мировой прямоугольник `(world_min, world_max)` в экран с отступом `padding_px`.
+    /// Вписывает мировой прямоугольник `(world_min, world_max)` в экран с отступом `padding_px`
+    /// (поддерживает гигантские доски 9 ГБ+ на масштабе вплоть до `0.1%` с защитой от вырожденных координат).
     pub fn fit_world_bounds(&mut self, world_min: Vec2, world_max: Vec2, padding_px: f32) {
+        if !world_min.is_finite() || !world_max.is_finite() {
+            return;
+        }
         let vp = self.viewport_size.max(Vec2::new(64.0, 64.0));
         let avail = (vp - Vec2::splat(padding_px * 2.0)).max(Vec2::new(32.0, 32.0));
         let extent = (world_max - world_min).max(Vec2::ONE);
 
         let scale_x = avail.x / extent.x;
         let scale_y = avail.y / extent.y;
-        self.zoom = scale_x.min(scale_y).clamp(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
+        let raw_zoom = scale_x.min(scale_y);
+        if !raw_zoom.is_finite() || raw_zoom <= 0.0 {
+            return;
+        }
+        self.zoom = raw_zoom.clamp(MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
 
         let world_center = (world_min + world_max) * 0.5;
-        self.offset = vp * 0.5 - world_center * self.zoom;
+        let new_offset = vp * 0.5 - world_center * self.zoom;
+        if new_offset.is_finite() {
+            self.offset = new_offset;
+        }
     }
 
     /// Быстрый фокус на конкретной картинке (как `Space` / двойной клик в PureRef) и возврат назад.
@@ -158,5 +169,14 @@ mod tests {
 
         let screen_back = cam.world_to_screen(world_after);
         assert!((screen_back - cursor).length() < 1e-2);
+    }
+
+    #[test]
+    fn test_fit_world_bounds_handles_giant_board_at_sub_percent_zoom() {
+        let mut cam = CanvasCamera::new();
+        cam.sync_viewport_size(Vec2::new(1280.0, 760.0));
+        cam.fit_world_bounds(Vec2::new(-120_000.0, -90_000.0), Vec2::new(120_000.0, 90_000.0), 48.0);
+        assert!(cam.zoom >= MIN_CANVAS_ZOOM && cam.zoom < 0.01);
+        assert!(cam.offset.is_finite());
     }
 }
