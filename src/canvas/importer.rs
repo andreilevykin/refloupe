@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use iced::widget::image::Handle;
 use rayon::prelude::*;
 
-use crate::canvas::item::LodUpgradeTarget;
+use crate::canvas::item::{CanvasItemId, LodUpgradeTarget};
 use crate::canvas::transform::apply_nondestructive_transform;
 use crate::canvas::LodUpgradeRequest;
 use crate::io::archive::{list_archive_images_with_sizes, stream_archive_selected_images};
