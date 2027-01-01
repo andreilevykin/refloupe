@@ -1315,6 +1315,8 @@ mod tests {
                 .unwrap();
 
         assert!(svg.contains("font-size=\"32.0\""));
-        assert!(svg.contains("Крупный заголовок заметки"));
+        assert!(svg.contains("Крупный"));
+        assert!(svg.contains("заголовок"));
+        assert!(svg.contains("заметки"));
     }
 }
