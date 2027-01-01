@@ -823,7 +823,7 @@ mod tests {
         let large = RgbaBitmap {
             width: 1200,
             height: 800,
-            rgba: vec![180u8; 1200 * 800 * 4],
+            rgba: [180u8, 180, 180, 255].repeat(1200 * 800),
         };
         let lod = build_lod_pyramid(&large);
         assert!(!lod.is_placeholder);
