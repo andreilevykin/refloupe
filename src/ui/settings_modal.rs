@@ -7,7 +7,7 @@ use iced::{Alignment, Background, Color, Element, Length, Padding, Theme};
 
 use crate::io::dedup::DedupMode;
 use crate::io::project_rfb::ProjectStorageMode;
-use crate::io::settings::{AppSettings, AppThemeMode, CanvasInputMode};
+use crate::io::settings::{AppSettings, AppThemeMode};
 use crate::platform::updater::CURRENT_APP_VERSION;
 use crate::ui::icons::{icon_only, icon_with_text, IconTone, UiIcon};
 use crate::ui::theme::{
@@ -33,8 +33,8 @@ pub struct SettingsModalState {
 pub enum SettingsModalAction {
     SwitchTab(SettingsTab),
     SetTheme(AppThemeMode),
-    SetCanvasInputMode(CanvasInputMode),
     SetRamLimitMb(u32),
+    SetImportPauseThresholdGb(u32),
     SetDefaultStorage(ProjectStorageMode),
     CycleDefaultDedup,
     ToggleDoubleClickBehavior,
@@ -68,7 +68,7 @@ pub fn view_settings_modal<'a, Message: Clone + 'a>(
             SettingsTab::Preferences,
         )));
 
-    let tab_keys = button(text("Горячие клавиши (F1)").size(13))
+    let tab_keys = button(text("Клавиши (F1)").size(13))
         .padding([5, 12])
         .style(dock_button(state.tab == SettingsTab::Shortcuts))
         .on_press(map_msg(SettingsModalAction::SwitchTab(
@@ -144,24 +144,6 @@ fn view_preferences_tab<'a, Message: Clone + 'a>(
         );
     }
 
-    let mut input_row = row![
-        text("Навигация (тачпад / мышь):")
-            .size(12)
-            .style(muted_text),
-        horizontal_space(),
-    ]
-    .spacing(5)
-    .align_y(Alignment::Center);
-
-    for imode in CanvasInputMode::ALL {
-        input_row = input_row.push(
-            button(text(imode.settings_label_ru()).size(11))
-                .padding([5, 9])
-                .style(dock_button(settings.canvas_input_mode == imode))
-                .on_press(map_msg(SettingsModalAction::SetCanvasInputMode(imode))),
-        );
-    }
-
     let ram_mb = settings.ram_cache_limit_mb;
     let ram_slider = slider(512.0..=8192.0, ram_mb as f32, move |v| {
         let stepped = ((v / 256.0).round() * 256.0) as u32;
@@ -173,13 +155,14 @@ fn view_preferences_tab<'a, Message: Clone + 'a>(
 
     let ram_block = column![
         row![
-            text("Лимит памяти под кэш текстур:")
+            text("Лимит кэша текстур:")
                 .size(12)
                 .style(muted_text),
             horizontal_space(),
             text(format!(
-                "{} МБ (холст: до {} full-res фото · просмотр: +/-{} кадров)",
+                "{} МБ (холст: до {} превью / {} full-res · просмотр: +/-{})",
                 ram_mb,
+                settings.max_canvas_preview_textures(),
                 settings.max_canvas_full_res_textures(),
                 settings.viewer_retain_radius()
             ))
@@ -189,6 +172,22 @@ fn view_preferences_tab<'a, Message: Clone + 'a>(
         ram_slider,
     ]
     .spacing(4);
+
+    let mut pause_row = row![
+        text("Пауза импорта при объёме:").size(12).style(muted_text),
+        horizontal_space(),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    for gb in [4u32, 8, 16, 32] {
+        pause_row = pause_row.push(
+            button(text(format!("{} ГБ", gb)).size(12))
+                .padding([4, 9])
+                .style(dock_button(settings.import_pause_threshold_gb == gb))
+                .on_press(map_msg(SettingsModalAction::SetImportPauseThresholdGb(gb))),
+        );
+    }
 
     let storage_row = row![
         text("Сохранение .rfb:").size(12).style(muted_text),
@@ -215,7 +214,7 @@ fn view_preferences_tab<'a, Message: Clone + 'a>(
 
     let dedup_mode: DedupMode = settings.default_dedup_mode();
     let dedup_row = row![
-        text("Анти-дубли при старте:")
+        text("Фильтр дубликатов:")
             .size(12)
             .style(muted_text),
         horizontal_space(),
@@ -227,7 +226,7 @@ fn view_preferences_tab<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     let dbl_row = row![
-        text("Двойной клик в Просмотрщике:")
+        text("Двойной клик в Просмотре:")
             .size(12)
             .style(muted_text),
         horizontal_space(),
@@ -258,7 +257,7 @@ fn view_preferences_tab<'a, Message: Clone + 'a>(
         (
             UiIcon::CheckboxOn,
             IconTone::OnAccentWhite,
-            "Предупреждать о несохранённом холсте при выходе и смене проекта",
+            "Предупреждать о несохранённом холсте при выходе и смене сцены",
         )
     } else {
         (
@@ -330,8 +329,8 @@ fn view_preferences_tab<'a, Message: Clone + 'a>(
 
     let mut col = column![
         theme_row,
-        input_row,
         ram_block,
+        pause_row,
         storage_row,
         dedup_row,
         dbl_row,
@@ -356,23 +355,23 @@ fn view_preferences_tab<'a, Message: Clone + 'a>(
 
 fn view_shortcuts_tab<'a, Message: 'a>() -> Element<'a, Message> {
     let shortcuts: &[(&str, &str)] = &[
-        ("Tab или 1 / 2 / 3", "Переключение: Просмотрщик <-> Холст <-> Пометки (любая раскладка RU/EN)"),
-        ("Стрелки Влево / Вправо", "Листать фото в порядке Проводника и вложенных подпапок"),
-        ("Shift + Enter", "Отправить текущее фото из Просмотрщика на Холст"),
-        ("Рука (H) / Пробел+ЛКМ", "Режим перемещения по холсту как в FigJam / временная ладонь"),
-        ("Тачпад 2 пальца / Ctrl", "Плавное панорамирование X/Y двумя пальцами и зум щипком"),
-        ("Пробел / Двойной клик", "Быстрый фокус на фото (или пауза GIF / слайд-шоу)"),
-        ("F / Z / G", "Вписать в экран / Масштаб 1:1 / Собрать сетку на холсте"),
-        ("Ctrl + Z / Ctrl + Y", "Многошаговая отмена и повтор любых действий на холсте"),
-        ("C / R / Shift+H / V / 0", "Неразрушающая обрезка / Поворот 90° / Отражение X и Y / Сброс"),
-        ("N / T / A / S / P / E", "Пометки: Стикер (Drag & Drop), Текст, Стрелка, Фигура, Маркер, Ластик"),
-        ("2x клик по стикеру", "Ввод текста прямо на месте (Ctrl+Enter — готово, Ctrl+ +/- — шрифт)"),
-        ("Backspace / Delete", "Удалить выделенные объекты с холста (файл на диске цел)"),
-        ("I", "Открыть боковую шторку конвертации форматов и EXIF / XMP"),
-        ("Ctrl + E / Ctrl + Shift + E", "Склейка холста 1:1 / Пакетно привести фото к 1 формату в папку"),
-        ("Ctrl + Shift + C", "Мгновенно скопировать склейку 1:1 в буфер обмена"),
-        ("Ctrl + O / Ctrl + S", "Открыть фото, архив или проект / Сохранить проект (.rfb)"),
-        ("F11 / Ctrl + B / F1", "Полный экран / Окно без рамки / Эта памятка"),
+        ("Tab или 1 / 2", "Переключение: Просмотр <-> Холст (любая раскладка RU/EN)"),
+        ("Стрелки Влево / Вправо", "Листать фото в Просмотре"),
+        ("Shift + Enter", "Отправить текущее фото на Холст"),
+        ("Рука (H) / Пробел+ЛКМ", "Перемещение по холсту / временная ладонь"),
+        ("Тачпад 2 пальца / Ctrl", "Сдвиг двумя пальцами и зум щипком (работает автоматически)"),
+        ("Пробел / Двойной клик", "Фокус на фото (или пауза GIF / слайд-шоу)"),
+        ("F / Z / G", "Вписать / Масштаб 1:1 / Собрать сетку"),
+        ("Ctrl + Z / Ctrl + Y", "Отмена и повтор действий на холсте"),
+        ("C / R / Shift+H / V / 0", "Обрезка / Поворот 90° / Отражение X и Y / Сброс"),
+        ("N / T / A / S / P / E", "Пометки на холсте: Стикер, Текст, Стрелка, Фигура, Маркер, Ластик"),
+        ("2x клик по стикеру", "Ввод текста (Ctrl+Enter — готово, Ctrl+ +/- — шрифт)"),
+        ("Backspace / Delete", "Удалить выделенное с холста (файлы на диске целы)"),
+        ("I", "Боковая панель формата и метаданных EXIF / XMP"),
+        ("Ctrl + E / Ctrl + Shift + E", "Экспорт и склейка / Пакетная конвертация в папку"),
+        ("Ctrl + Shift + C", "Скопировать склейку 1:1 в буфер обмена"),
+        ("Ctrl + O / Ctrl + S", "Открыть файл / Сохранить сцену (.rfb)"),
+        ("F11 / Ctrl + B / F1", "Полный экран / Без рамки / Клавиши"),
     ];
 
     let mut list = column![].spacing(7);

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::num::NonZeroUsize;
@@ -36,31 +37,46 @@ fn cache_put(archive: &Path, entry: &str, data: &Arc<Vec<u8>>) {
     }
 }
 
-/// Быстро читает оглавление архива (`ZIP`, `7z`, `TAR`, `TAR.GZ`, `RAR`) без распаковки на диск
-/// и возвращает список изображений в естественном порядке Проводника Windows.
-pub fn list_archive_images(archive_path: &Path) -> anyhow::Result<Vec<MediaSource>> {
+/// Запись оглавления архива с точным распакованным размером в байтах (без распаковки пикселей).
+#[derive(Debug, Clone)]
+pub struct ArchiveImageMeta {
+    pub entry: String,
+    pub size_bytes: u64,
+}
+
+/// Быстро читает оглавление архива (`ZIP`, `7z`, `TAR`, `TAR.GZ`, `RAR`) с размерами каждого изображения
+/// в естественном порядке Проводника Windows (без распаковки тел файлов).
+pub fn list_archive_images_with_sizes(
+    archive_path: &Path,
+) -> anyhow::Result<Vec<ArchiveImageMeta>> {
     let kind = detect_archive_kind(archive_path)
         .ok_or_else(|| anyhow::anyhow!("Неподдерживаемый формат архива"))?;
 
-    let mut entry_names: Vec<String> = match kind {
-        ArchiveKind::Zip => list_zip_entries(archive_path)?,
-        ArchiveKind::SevenZ => list_sevenz_entries(archive_path)?,
-        ArchiveKind::Tar => list_tar_entries(BufReader::new(File::open(archive_path)?))?,
+    let mut entries: Vec<ArchiveImageMeta> = match kind {
+        ArchiveKind::Zip => list_zip_entries_with_sizes(archive_path)?,
+        ArchiveKind::SevenZ => list_sevenz_entries_with_sizes(archive_path)?,
+        ArchiveKind::Tar => list_tar_entries_with_sizes(BufReader::new(File::open(archive_path)?))?,
         ArchiveKind::TarGz => {
             let gz = GzDecoder::new(BufReader::new(File::open(archive_path)?));
-            list_tar_entries(gz)?
+            list_tar_entries_with_sizes(gz)?
         }
-        ArchiveKind::Rar => list_cli_archive_entries(archive_path)?,
+        ArchiveKind::Rar => list_cli_archive_entries_with_sizes(archive_path)?,
     };
 
-    entry_names.sort_by(|a, b| natural_relative_path_cmp(a, b));
-    entry_names.dedup();
+    entries.sort_by(|a, b| natural_relative_path_cmp(&a.entry, &b.entry));
+    entries.dedup_by(|a, b| a.entry == b.entry);
+    Ok(entries)
+}
 
-    Ok(entry_names
+/// Быстро читает оглавление архива (`ZIP`, `7z`, `TAR`, `TAR.GZ`, `RAR`) без распаковки на диск
+/// и возвращает список изображений в естественном порядке Проводника Windows.
+pub fn list_archive_images(archive_path: &Path) -> anyhow::Result<Vec<MediaSource>> {
+    let metas = list_archive_images_with_sizes(archive_path)?;
+    Ok(metas
         .into_iter()
-        .map(|entry| MediaSource::ArchiveEntry {
+        .map(|m| MediaSource::ArchiveEntry {
             archive: archive_path.to_path_buf(),
-            entry,
+            entry: m.entry,
         })
         .collect())
 }
@@ -97,14 +113,23 @@ pub fn read_archive_entry(archive_path: &Path, entry_name: &str) -> anyhow::Resu
     Ok(arc)
 }
 
-/// Потоково обходит все изображения архива за один последовательный проход —
-/// оптимально для сброса целого `.zip`, `.7z`, `.tar.gz` или `.rar` на бесконечный холст.
-pub fn stream_archive_images<F>(archive_path: &Path, mut on_image: F) -> anyhow::Result<usize>
+/// Потоково извлекает из архива только выбранный набор записей `allowed_entries` (или все, если `None`)
+/// за один проход, без буферизации всего архива в RAM — позволяет останавливать импорт на конкретной картинке
+/// внутри архива (например, на пороге 8 ГБ), не отбрасывая архив целиком.
+pub fn stream_archive_selected_images<F>(
+    archive_path: &Path,
+    allowed_entries: Option<&HashSet<String>>,
+    mut on_image: F,
+) -> anyhow::Result<usize>
 where
     F: FnMut(MediaSource, Arc<Vec<u8>>) -> bool,
 {
     let kind = detect_archive_kind(archive_path)
         .ok_or_else(|| anyhow::anyhow!("Неподдерживаемый формат архива"))?;
+
+    let is_allowed = |name: &str| -> bool {
+        allowed_entries.map_or(true, |set| set.contains(name))
+    };
 
     let mut count = 0usize;
 
@@ -116,7 +141,10 @@ where
             for i in 0..zip.len() {
                 if let Ok(entry) = zip.by_index_raw(i) {
                     let name = entry.name().to_string();
-                    if !name.ends_with('/') && !name.ends_with('\\') && is_supported_image_name(&name)
+                    if !name.ends_with('/')
+                        && !name.ends_with('\\')
+                        && is_supported_image_name(&name)
+                        && is_allowed(&name)
                     {
                         indices_and_names.push((i, name));
                     }
@@ -144,49 +172,53 @@ where
         ArchiveKind::SevenZ => {
             let mut sz = SevenZReader::open(archive_path, Password::empty())
                 .map_err(|e| anyhow::anyhow!("Ошибка открытия 7z: {}", e))?;
-            let mut extracted: Vec<(String, Arc<Vec<u8>>)> = Vec::new();
+            let target_count = allowed_entries.map(|s| s.len());
+            // Стримим файлы прямо в callback без накопления всех гигабайт архива в одном Vec
             sz.for_each_entries(|entry, reader| {
                 let name = entry.name().to_string();
-                if !entry.is_directory() && is_supported_image_name(&name) {
-                    let mut buf = Vec::new();
+                if !entry.is_directory() && is_supported_image_name(&name) && is_allowed(&name) {
+                    let mut buf = Vec::with_capacity(entry.size() as usize);
                     reader.read_to_end(&mut buf)?;
-                    extracted.push((name, Arc::new(buf)));
+                    let arc = Arc::new(buf);
+                    cache_put(archive_path, &name, &arc);
+                    count += 1;
+                    let src = MediaSource::ArchiveEntry {
+                        archive: archive_path.to_path_buf(),
+                        entry: name,
+                    };
+                    if !on_image(src, arc) {
+                        return Ok(false);
+                    }
+                    if target_count.map_or(false, |lim| count >= lim) {
+                        return Ok(false);
+                    }
                 }
                 Ok(true)
             })
             .map_err(|e| anyhow::anyhow!("Ошибка чтения потока 7z: {}", e))?;
-
-            extracted.sort_by(|a, b| natural_relative_path_cmp(&a.0, &b.0));
-            for (name, arc) in extracted {
-                cache_put(archive_path, &name, &arc);
-                count += 1;
-                let src = MediaSource::ArchiveEntry {
-                    archive: archive_path.to_path_buf(),
-                    entry: name,
-                };
-                if !on_image(src, arc) {
-                    break;
-                }
-            }
         }
 
         ArchiveKind::Tar => {
             count = stream_tar_entries(
                 archive_path,
                 BufReader::new(File::open(archive_path)?),
+                allowed_entries,
                 &mut on_image,
             )?;
         }
 
         ArchiveKind::TarGz => {
             let gz = GzDecoder::new(BufReader::new(File::open(archive_path)?));
-            count = stream_tar_entries(archive_path, gz, &mut on_image)?;
+            count = stream_tar_entries(archive_path, gz, allowed_entries, &mut on_image)?;
         }
 
         ArchiveKind::Rar => {
             let sources = list_archive_images(archive_path)?;
             for src in sources {
                 if let MediaSource::ArchiveEntry { ref entry, .. } = src {
+                    if !is_allowed(entry) {
+                        continue;
+                    }
                     let arc = read_archive_entry(archive_path, entry)?;
                     count += 1;
                     if !on_image(src, arc) {
@@ -200,17 +232,22 @@ where
     Ok(count)
 }
 
-fn list_zip_entries(archive_path: &Path) -> anyhow::Result<Vec<String>> {
+fn list_zip_entries_with_sizes(archive_path: &Path) -> anyhow::Result<Vec<ArchiveImageMeta>> {
     let file = File::open(archive_path)?;
-    let zip = zip::ZipArchive::new(BufReader::new(file))?;
-    let names = zip
-        .file_names()
-        .filter(|name| {
-            !name.ends_with('/') && !name.ends_with('\\') && is_supported_image_name(name)
-        })
-        .map(str::to_string)
-        .collect();
-    Ok(names)
+    let mut zip = zip::ZipArchive::new(BufReader::new(file))?;
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index_raw(i) {
+            let name = entry.name().to_string();
+            if !name.ends_with('/') && !name.ends_with('\\') && is_supported_image_name(&name) {
+                out.push(ArchiveImageMeta {
+                    entry: name,
+                    size_bytes: entry.size(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn extract_zip_single(archive_path: &Path, entry_name: &str) -> anyhow::Result<Vec<u8>> {
@@ -222,17 +259,20 @@ fn extract_zip_single(archive_path: &Path, entry_name: &str) -> anyhow::Result<V
     Ok(buf)
 }
 
-fn list_sevenz_entries(archive_path: &Path) -> anyhow::Result<Vec<String>> {
+fn list_sevenz_entries_with_sizes(archive_path: &Path) -> anyhow::Result<Vec<ArchiveImageMeta>> {
     let sz = SevenZReader::open(archive_path, Password::empty())
         .map_err(|e| anyhow::anyhow!("Ошибка чтения заголовка 7z: {}", e))?;
-    let names = sz
+    let entries = sz
         .archive()
         .files
         .iter()
         .filter(|f| !f.is_directory() && is_supported_image_name(f.name()))
-        .map(|f| f.name().to_string())
+        .map(|f| ArchiveImageMeta {
+            entry: f.name().to_string(),
+            size_bytes: f.size(),
+        })
         .collect();
-    Ok(names)
+    Ok(entries)
 }
 
 fn extract_sevenz_single(archive_path: &Path, target_name: &str) -> anyhow::Result<Vec<u8>> {
@@ -254,19 +294,22 @@ fn extract_sevenz_single(archive_path: &Path, target_name: &str) -> anyhow::Resu
     found.ok_or_else(|| anyhow::anyhow!("Файл «{}» не найден внутри 7z", target_name))
 }
 
-fn list_tar_entries<R: Read>(reader: R) -> anyhow::Result<Vec<String>> {
+fn list_tar_entries_with_sizes<R: Read>(reader: R) -> anyhow::Result<Vec<ArchiveImageMeta>> {
     let mut tar = tar::Archive::new(reader);
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     for item in tar.entries()? {
         let entry = item?;
         if entry.header().entry_type().is_file() {
             let path_str = entry.path()?.to_string_lossy().into_owned();
             if is_supported_image_name(&path_str) {
-                names.push(path_str);
+                entries.push(ArchiveImageMeta {
+                    entry: path_str,
+                    size_bytes: entry.size(),
+                });
             }
         }
     }
-    Ok(names)
+    Ok(entries)
 }
 
 fn extract_tar_single<R: Read>(reader: R, target_name: &str) -> anyhow::Result<Vec<u8>> {
@@ -288,6 +331,7 @@ fn extract_tar_single<R: Read>(reader: R, target_name: &str) -> anyhow::Result<V
 fn stream_tar_entries<R, F>(
     archive_path: &Path,
     reader: R,
+    allowed_entries: Option<&HashSet<String>>,
     on_image: &mut F,
 ) -> anyhow::Result<usize>
 where
@@ -296,11 +340,14 @@ where
 {
     let mut tar = tar::Archive::new(reader);
     let mut count = 0usize;
+    let target_count = allowed_entries.map(|s| s.len());
     for item in tar.entries()? {
         let mut entry = item?;
         if entry.header().entry_type().is_file() {
             let name = entry.path()?.to_string_lossy().into_owned();
-            if is_supported_image_name(&name) {
+            if is_supported_image_name(&name)
+                && allowed_entries.map_or(true, |set| set.contains(&name))
+            {
                 let mut buf = Vec::with_capacity(entry.size() as usize);
                 entry.read_to_end(&mut buf)?;
                 let arc = Arc::new(buf);
@@ -313,10 +360,30 @@ where
                 if !on_image(src, arc) {
                     break;
                 }
+                if target_count.map_or(false, |lim| count >= lim) {
+                    break;
+                }
             }
         }
     }
     Ok(count)
+}
+
+fn list_cli_archive_entries_with_sizes(archive_path: &Path) -> anyhow::Result<Vec<ArchiveImageMeta>> {
+    let names = list_cli_archive_entries(archive_path)?;
+    let total_file_bytes = std::fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+    let est_each = if names.is_empty() {
+        0
+    } else {
+        (total_file_bytes / names.len() as u64).max(1)
+    };
+    Ok(names
+        .into_iter()
+        .map(|entry| ArchiveImageMeta {
+            entry,
+            size_bytes: est_each,
+        })
+        .collect())
 }
 
 /// Потоковое чтение оглавления RAR (и нестандартных архивов) через встроенный в Windows `System32\tar.exe` (`libarchive`) или `7z.exe`.
@@ -488,6 +555,22 @@ mod tests {
         assert_eq!(listed[0].full_display_path().ends_with("chapter_2/page_2.png"), true);
         assert_eq!(listed[1].full_display_path().ends_with("chapter_2/page_10.png"), true);
         assert_eq!(listed[2].full_display_path().ends_with("chapter_10/page_1.png"), true);
+
+        // Проверяем чтение размеров и выборочное потоковое извлечение отдельных картинок из архива
+        let metas = list_archive_images_with_sizes(&zip_path).unwrap();
+        assert_eq!(metas.len(), 3);
+        assert!(metas.iter().all(|m| m.size_bytes > 0));
+
+        let mut only_first = HashSet::new();
+        only_first.insert(metas[0].entry.clone());
+        let mut streamed_names = Vec::new();
+        let streamed_cnt = stream_archive_selected_images(&zip_path, Some(&only_first), |src, _| {
+            streamed_names.push(src.display_name());
+            true
+        })
+        .unwrap();
+        assert_eq!(streamed_cnt, 1);
+        assert_eq!(streamed_names, vec!["page_2.png".to_string()]);
 
         let _ = std::fs::remove_file(&zip_path);
     }

@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ===================================================
-echo   Building RefLoupe v1.1 (Windows x64 Release)
+echo   Building RefLoupe v1.1.2 (Windows x64 Release)
 echo ===================================================
 
 if exist "%USERPROFILE%\.cargo\bin\cargo.exe" (
@@ -18,8 +18,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [1/3] Running unit tests...
-cargo test
+echo [1/3] Running unit tests in release profile...
+cargo test --release
 if errorlevel 1 (
     echo [ERROR] Unit tests failed.
     pause

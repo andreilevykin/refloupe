@@ -511,8 +511,6 @@ fn load_full_resolution_source(item: &CanvasItem) -> anyhow::Result<RgbaBitmap> 
         MediaSource::Clipboard { .. } => {
             if let Some(ref orig_arc) = item.lod.in_memory_original {
                 Ok((**orig_arc).clone())
-            } else if let Some(ref prev) = item.lod.preview_bmp {
-                Ok(prev.clone())
             } else {
                 Ok(item.lod.thumb_bmp.clone())
             }
@@ -1315,6 +1313,7 @@ mod tests {
                 .unwrap();
 
         assert!(svg.contains("font-size=\"32.0\""));
+        // При шрифте 32 px и ширине стикера 220 px длинная фраза переносится по словам на отдельные <text>-строки
         assert!(svg.contains("Крупный"));
         assert!(svg.contains("заголовок"));
         assert!(svg.contains("заметки"));

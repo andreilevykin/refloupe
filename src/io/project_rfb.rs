@@ -19,7 +19,7 @@ use crate::canvas::annotations::{
 };
 use crate::canvas::importer::ImportProgressTracker;
 use crate::canvas::item::{CanvasItem, CanvasItemId};
-use crate::io::dedup::{DedupMode, DedupRegistry};
+use crate::io::dedup::{compute_blake3, compute_dct_phash, DedupFingerprint, DedupMode, DedupRegistry};
 use crate::io::formats::{
     build_lod_pyramid, build_missing_placeholder_bitmap, decode_for_canvas_lod,
     decode_static_image, LodPyramid, RgbaBitmap,
@@ -445,20 +445,21 @@ pub fn load_rfb_project_with_progress_blocking(
         if entry.is_missing {
             missing_linked_files += 1;
         } else {
-            if let Some(raw_bytes) = entry.raw_bytes_for_dedup.take() {
-                let _ = dedup_registry.accept_raw_bytes(DedupMode::Off, &raw_bytes);
-            }
-            let ref_bmp = entry
-                .lod
-                .preview_bmp
-                .as_ref()
-                .unwrap_or(&entry.lod.thumb_bmp);
-            let _ = dedup_registry.accept_decoded_rgba(
-                DedupMode::Off,
-                &ref_bmp.rgba,
-                ref_bmp.width,
-                ref_bmp.height,
-            );
+            let exact_hash = entry
+                .raw_bytes_for_dedup
+                .take()
+                .map(|raw_bytes| compute_blake3(&raw_bytes));
+            let ref_bmp = &entry.lod.thumb_bmp;
+            let visual_phash = if ref_bmp.width > 0 && ref_bmp.height > 0 {
+                Some(compute_dct_phash(&ref_bmp.rgba, ref_bmp.width, ref_bmp.height))
+            } else {
+                None
+            };
+            entry.dedup_fp = DedupFingerprint {
+                exact_hash,
+                visual_phash,
+            };
+            dedup_registry.register_fingerprint(entry.dedup_fp);
         }
         loaded_assets.insert(asset_key, entry);
     }
@@ -518,6 +519,7 @@ pub fn load_rfb_project_with_progress_blocking(
             item.flip_y = flip_y;
             item.crop_uv = crop_uv;
             item.missing_source = asset.is_missing;
+            item.dedup_fp = asset.dedup_fp;
             item.refresh_transform_cache(false);
             items.push(item);
         }
@@ -614,6 +616,7 @@ struct DecodedAssetCacheEntry {
     lod: Arc<LodPyramid>,
     is_missing: bool,
     raw_bytes_for_dedup: Option<Vec<u8>>,
+    dedup_fp: DedupFingerprint,
 }
 
 fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntry)> {
@@ -654,6 +657,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                     lod,
                     is_missing: false,
                     raw_bytes_for_dedup: Some(raw_bytes),
+                dedup_fp: DedupFingerprint::default(),
                 },
             ));
         }
@@ -676,6 +680,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                         lod,
                         is_missing: false,
                         raw_bytes_for_dedup: Some(bytes),
+                dedup_fp: DedupFingerprint::default(),
                     },
                 ));
             }
@@ -697,6 +702,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                 lod,
                 is_missing: true,
                 raw_bytes_for_dedup: None,
+                dedup_fp: DedupFingerprint::default(),
             },
         ));
     }
@@ -720,6 +726,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                         lod,
                         is_missing: false,
                         raw_bytes_for_dedup: Some((*arc_bytes).clone()),
+                dedup_fp: DedupFingerprint::default(),
                     },
                 ));
             }
@@ -740,6 +747,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                 lod,
                 is_missing: true,
                 raw_bytes_for_dedup: None,
+                dedup_fp: DedupFingerprint::default(),
             },
         ));
     }

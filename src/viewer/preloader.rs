@@ -91,6 +91,14 @@ impl Preloader {
         self.cache.clear();
     }
 
+    pub fn collect_embedded_ids(&self, out: &mut std::collections::HashSet<u64>) {
+        for src in self.cache.keys() {
+            if let Some(id) = src.embedded_id() {
+                out.insert(id);
+            }
+        }
+    }
+
     pub fn evict_outside_window(&mut self, sources: &[MediaSource], current_idx: usize) {
         if sources.is_empty() {
             self.cache.clear();

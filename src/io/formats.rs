@@ -23,19 +23,15 @@ impl RgbaBitmap {
     }
 }
 
-/// Трёхступенчатая пирамида детализации текстуры (LOD) для бесконечного холста:
-/// позволяет держать на доске сотни 24-МП фото, не переполняя видеопамять,
-/// а также мгновенно пересчитывать неразрушающий Crop / Flip / Rotate без повторного чтения диска.
+/// Сверхлёгкий базовый уровень текстуры (`256 px`) для бесконечного холста:
+/// позволяет держать на доске тысячи 24-МП фото (~350 КБ на карточку вместо 8+ МБ),
+/// а уровни `1024 px` и `Оригинал 1:1` подгружаются по бюджету строго для видимых на экране карточек.
 #[derive(Debug, Clone)]
 pub struct LodPyramid {
     /// Лёгкая GPU-текстура до 256 px по длинной стороне (~256 КБ VRAM) — для общего обзора холста.
     pub thumb_256: Handle,
-    /// Исходный буфер 256 px в RAM для мгновенного предпросмотра поворота/обрезки (~180 КБ).
+    /// Исходный буфер 256 px в RAM для мгновенного предпросмотра поворота/обрезки и `pHash`.
     pub thumb_bmp: RgbaBitmap,
-    /// Средняя GPU-текстура до 1024 px (~4 МБ VRAM) — для среднего и крупного зума.
-    pub preview_1024: Option<Handle>,
-    /// Исходный буфер до 1024 px в RAM для чёткой отрисовки повёрнутых/обрезанных карточек.
-    pub preview_bmp: Option<RgbaBitmap>,
     /// Полный оригинал в памяти только для кадров из буфера обмена (чтобы склейка 1:1 не теряла пиксели).
     pub in_memory_original: Option<Arc<RgbaBitmap>>,
 }
@@ -47,10 +43,12 @@ pub struct JpegStreamInfo {
     pub height: u32,
     pub components: u8,
     pub is_progressive_or_dri: bool,
+    pub has_sos: bool,
     pub has_eoi: bool,
 }
 
-/// Проверяет целостность JPEG-потока: размеры из `SOF`, наличие `DRI`/прогрессивной развёртки и закрывающего `FF D9`.
+/// Проверяет целостность JPEG-потока: размеры из `SOF`, наличие `SOS` (данных скана),
+/// `DRI`/прогрессивной развёртки и закрывающего маркера `FF D9`.
 pub fn inspect_jpeg_stream(bytes: &[u8]) -> Option<JpegStreamInfo> {
     if bytes.len() < 16 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return None;
@@ -67,6 +65,7 @@ pub fn inspect_jpeg_stream(bytes: &[u8]) -> Option<JpegStreamInfo> {
     let mut components = 3u8;
     let mut is_progressive = false;
     let mut has_dri = false;
+    let mut has_sos = false;
 
     while p + 2 <= bytes.len() {
         if bytes[p] != 0xFF {
@@ -81,7 +80,16 @@ pub fn inspect_jpeg_stream(bytes: &[u8]) -> Option<JpegStreamInfo> {
         let marker = bytes[p];
         p += 1;
 
-        if marker == 0xD9 || marker == 0xDA {
+        if marker == 0xD9 {
+            break;
+        }
+        if marker == 0xDA {
+            if p + 2 <= bytes.len() {
+                let seg_len = u16::from_be_bytes([bytes[p], bytes[p + 1]]) as usize;
+                if seg_len >= 6 && p + seg_len + 2 <= bytes.len() {
+                    has_sos = true;
+                }
+            }
             break;
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
@@ -122,11 +130,12 @@ pub fn inspect_jpeg_stream(bytes: &[u8]) -> Option<JpegStreamInfo> {
         height,
         components,
         is_progressive_or_dri: is_progressive || has_dri || components == 4,
+        has_sos,
         has_eoi,
     })
 }
 
-/// Строит уровни `1024 px` и `256 px` каскадно (`orig -> 1024 -> 256`) без двойного клонирования 24-МП буфера.
+/// Строит компактный базовый уровень `<= 256 px` без постоянного хранения 4-МБ копий `1024 px` в RAM/VRAM.
 pub fn build_lod_pyramid(bitmap: &RgbaBitmap) -> LodPyramid {
     let w = bitmap.width.max(1);
     let h = bitmap.height.max(1);
@@ -136,8 +145,6 @@ pub fn build_lod_pyramid(bitmap: &RgbaBitmap) -> LodPyramid {
         return LodPyramid {
             thumb_256: bitmap.to_handle_cloned(),
             thumb_bmp: bitmap.clone(),
-            preview_1024: None,
-            preview_bmp: None,
             in_memory_original: None,
         };
     }
@@ -147,23 +154,12 @@ pub fn build_lod_pyramid(bitmap: &RgbaBitmap) -> LodPyramid {
         return LodPyramid {
             thumb_256: fallback,
             thumb_bmp: bitmap.clone(),
-            preview_1024: None,
-            preview_bmp: None,
             in_memory_original: None,
         };
     };
 
-    let cap = max_side.min(1024);
-    let (pw, ph) = fit_within_box(w, h, cap);
-    let prev_img = if pw == w && ph == h {
-        src_img
-    } else {
-        image::imageops::resize(&src_img, pw, ph, FilterType::Triangle)
-    };
-
-    // Ресайз `1024 -> 256` выполняется в ~36 раз быстрее повторного прохода по 24-МП исходнику
-    let (tw, th) = fit_within_box(pw, ph, 256);
-    let thumb_raw = image::imageops::resize(&prev_img, tw, th, FilterType::Triangle).into_raw();
+    let (tw, th) = fit_within_box(w, h, 256);
+    let thumb_raw = image::imageops::resize(&src_img, tw, th, FilterType::Triangle).into_raw();
     let thumb_256 = Handle::from_rgba(tw, th, thumb_raw.clone());
     let thumb_bmp = RgbaBitmap {
         width: tw,
@@ -171,19 +167,9 @@ pub fn build_lod_pyramid(bitmap: &RgbaBitmap) -> LodPyramid {
         rgba: thumb_raw,
     };
 
-    let prev_raw = prev_img.into_raw();
-    let handle = Handle::from_rgba(pw, ph, prev_raw.clone());
-    let bmp = RgbaBitmap {
-        width: pw,
-        height: ph,
-        rgba: prev_raw,
-    };
-
     LodPyramid {
         thumb_256,
         thumb_bmp,
-        preview_1024: Some(handle),
-        preview_bmp: Some(bmp),
         in_memory_original: None,
     }
 }
@@ -217,25 +203,36 @@ pub fn build_missing_placeholder_bitmap(orig_w: u32, orig_h: u32) -> RgbaBitmap 
     }
 }
 
-/// Ускоренное декодирование специально для импорта пачек фото, архивов и сцен `.pur` на Холст:
-/// возвращает истинные размеры оригинала `(orig_w, orig_h)` и буфер масштаба `<= 1024 px` для `LodPyramid`.
+/// Ускоренное декодирование для импорта сотен и тысяч фото на Холст:
+/// на Windows сразу аппаратно масштабирует до `<= 256 px`, экономя CPU и RAM при первичной загрузке.
 pub fn decode_for_canvas_lod(
     ext_lower: &str,
     bytes: &[u8],
 ) -> anyhow::Result<((u32, u32), RgbaBitmap)> {
+    decode_for_canvas_lod_max(ext_lower, bytes, 256)
+}
+
+/// Декодирует изображение для уровня детализации `<= max_side` (например, `256 px` при импорте
+/// или `1024 px` по требованию только для видимых карточек).
+pub fn decode_for_canvas_lod_max(
+    ext_lower: &str,
+    bytes: &[u8],
+    max_side: u32,
+) -> anyhow::Result<((u32, u32), RgbaBitmap)> {
+    let cap = max_side.max(64);
     let looks_like_jpeg = matches!(ext_lower, "jpg" | "jpeg")
         || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF);
 
     if looks_like_jpeg {
         let info = inspect_jpeg_stream(bytes)
             .ok_or_else(|| anyhow::anyhow!("Некорректный заголовок JPEG"))?;
-        if !info.has_eoi {
-            anyhow::bail!("Обрезанный поток JPEG без закрывающего маркера EOI");
+        if !info.has_sos || !info.has_eoi {
+            anyhow::bail!("Обрезанный или неполный поток JPEG без скана SOS / маркера EOI");
         }
 
         #[cfg(target_os = "windows")]
         {
-            if let Ok((orig_dims, scaled_bmp)) = decode_via_windows_imaging_scaled(bytes, Some(1024))
+            if let Ok((orig_dims, scaled_bmp)) = decode_via_windows_imaging_scaled(bytes, Some(cap))
             {
                 return Ok((orig_dims, scaled_bmp));
             }
@@ -244,13 +241,27 @@ pub fn decode_for_canvas_lod(
 
     #[cfg(target_os = "windows")]
     if is_windows_codec_priority(ext_lower) {
-        if let Ok((orig_dims, scaled_bmp)) = decode_via_windows_imaging_scaled(bytes, Some(1024)) {
+        if let Ok((orig_dims, scaled_bmp)) = decode_via_windows_imaging_scaled(bytes, Some(cap)) {
             return Ok((orig_dims, scaled_bmp));
         }
     }
 
     let full_bmp = decode_static_image(ext_lower, bytes)?;
     let orig_dims = (full_bmp.width, full_bmp.height);
+    if orig_dims.0.max(orig_dims.1) > cap {
+        if let Some(src_img) = RgbaImage::from_raw(full_bmp.width, full_bmp.height, full_bmp.rgba) {
+            let (tw, th) = fit_within_box(orig_dims.0, orig_dims.1, cap);
+            let scaled = image::imageops::resize(&src_img, tw, th, FilterType::Triangle).into_raw();
+            return Ok((
+                orig_dims,
+                RgbaBitmap {
+                    width: tw,
+                    height: th,
+                    rgba: scaled,
+                },
+            ));
+        }
+    }
     Ok((orig_dims, full_bmp))
 }
 
@@ -289,8 +300,8 @@ pub fn decode_static_image(ext_lower: &str, bytes: &[u8]) -> anyhow::Result<Rgba
     if looks_like_jpeg {
         let info = inspect_jpeg_stream(bytes)
             .ok_or_else(|| anyhow::anyhow!("Некорректный заголовок JPEG"))?;
-        if !info.has_eoi {
-            anyhow::bail!("Обрезанный поток JPEG без закрывающего маркера EOI");
+        if !info.has_sos || !info.has_eoi {
+            anyhow::bail!("Обрезанный или неполный поток JPEG без скана SOS / маркера EOI");
         }
 
         // На Windows декодируем Progressive / DRI / CMYK и крупные JPEG через системный WinRT BitmapDecoder,
@@ -697,5 +708,32 @@ mod tests {
         assert_eq!(bmp.width, 256);
         assert_eq!(bmp.height, 128);
         assert_eq!(bmp.rgba.len(), 256 * 128 * 4);
+    }
+
+    #[test]
+    fn test_jpeg_stub_without_sos_is_rejected() {
+        // SOI + SOF0 (32x24, 3 comp) + EOI без сегмента SOS — заглушка должна быть отсечена до WIC
+        let stub: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x18, 0x00, 0x20, 0x03, 0x01, 0x11,
+            0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9,
+        ];
+        let info = inspect_jpeg_stream(&stub).unwrap();
+        assert!(info.has_eoi);
+        assert!(!info.has_sos);
+        assert!(decode_for_canvas_lod("jpg", &stub).is_err());
+        assert!(decode_static_image("jpg", &stub).is_err());
+    }
+
+    #[test]
+    fn test_lod_pyramid_stays_compact_at_256px() {
+        let large = RgbaBitmap {
+            width: 1200,
+            height: 800,
+            rgba: vec![180u8; 1200 * 800 * 4],
+        };
+        let lod = build_lod_pyramid(&large);
+        assert!(lod.thumb_bmp.width <= 256);
+        assert!(lod.thumb_bmp.height <= 256);
+        assert!(lod.in_memory_original.is_none());
     }
 }

@@ -1,16 +1,24 @@
 #![allow(dead_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use iced::widget::image::Handle;
 use rayon::prelude::*;
 
-use crate::io::archive::stream_archive_images;
-use crate::io::dedup::{DedupMode, DedupRegistry};
+use crate::canvas::item::LodUpgradeTarget;
+use crate::canvas::transform::apply_nondestructive_transform;
+use crate::canvas::LodUpgradeRequest;
+use crate::io::archive::{list_archive_images_with_sizes, stream_archive_selected_images};
+use crate::io::dedup::{
+    compute_blake3, compute_dct_phash, DedupFingerprint, DedupMode, DedupRegistry,
+};
 use crate::io::formats::{
-    build_lod_pyramid, decode_for_canvas_lod, decode_static_image, LodPyramid, RgbaBitmap,
+    build_lod_pyramid, decode_for_canvas_lod, decode_for_canvas_lod_max, decode_static_image,
+    LodPyramid, RgbaBitmap,
 };
 use crate::io::pur_format::carve_embedded_images_from_pur;
 use crate::io::source::{
@@ -20,15 +28,61 @@ use crate::io::source::{
 use crate::platform::explorer_order::{is_ignored_directory_name, natural_filename_cmp};
 
 static CANVAS_CLIPBOARD_SEQ: AtomicUsize = AtomicUsize::new(1000);
-const PARALLEL_DECODE_CHUNK_SIZE: usize = 64;
 
-/// Потокобезопасный трекер прогресса и отмены фоновой загрузки папок, архивов, `.pur` и проектов `.rfb`.
+/// Порог авто-паузы потокового импорта по умолчанию: 8 ГБ суммарного объёма картинок.
+pub const DEFAULT_IMPORT_PAUSE_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Размер адаптивной микро-пачки для мгновенного старта параллельного декодирования без ступенек по 128.
+const STREAM_DECODE_BATCH_SIZE: usize = 16;
+/// Ограниченная глубина очереди между потоком-сканером и пулом декодеров (защита RAM).
+const STREAM_CHANNEL_CAPACITY: usize = 64;
+
+/// Сводка по объёму при срабатывании авто-паузы (> порога в ГБ).
+#[derive(Debug, Clone)]
+pub struct ImportPauseInfo {
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub threshold_bytes: u64,
+    pub already_admitted: usize,
+    pub fits_in_threshold_files: usize,
+}
+
+/// Решение пользователя в окне авто-паузы большого импорта.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportResumeDecision {
+    LoadAll,
+    LimitToThresholdBytes,
+    LimitToFirstCount(usize),
+    Cancel,
+}
+
+/// Расширенный снимок состояния потокового импорта для прогресс-бара и окна авто-паузы.
+#[derive(Debug, Clone)]
+pub struct ImportProgressSnapshot {
+    pub phase_title: String,
+    pub processed: usize,
+    pub total: usize,
+    pub total_bytes: u64,
+    pub scanning_active: bool,
+    pub paused_scope: Option<ImportPauseInfo>,
+}
+
+#[derive(Debug, Default)]
+struct ImportPauseGate {
+    paused_info: Option<ImportPauseInfo>,
+    decision: Option<ImportResumeDecision>,
+}
+
+/// Потокобезопасный трекер прогресса, живого знаменателя, авто-паузы (> 8 ГБ) и отмены фоновой загрузки.
 #[derive(Debug, Default)]
 pub struct ImportProgressTracker {
     pub processed: AtomicUsize,
     pub total: AtomicUsize,
+    pub total_bytes: AtomicU64,
+    pub scanning_active: AtomicBool,
     pub cancelled: AtomicBool,
     pub phase_title: Mutex<String>,
+    pause_gate: Mutex<ImportPauseGate>,
+    pause_cv: Condvar,
 }
 
 impl ImportProgressTracker {
@@ -36,8 +90,12 @@ impl ImportProgressTracker {
         Arc::new(Self {
             processed: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
+            total_bytes: AtomicU64::new(0),
+            scanning_active: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             phase_title: Mutex::new(initial_title.into()),
+            pause_gate: Mutex::new(ImportPauseGate::default()),
+            pause_cv: Condvar::new(),
         })
     }
 
@@ -49,8 +107,29 @@ impl ImportProgressTracker {
         self.processed.store(0, Ordering::Relaxed);
     }
 
-    pub fn add_total(&self, delta: usize) {
-        self.total.fetch_add(delta, Ordering::Relaxed);
+    pub fn set_phase_title_only(&self, title: impl Into<String>) {
+        if let Ok(mut guard) = self.phase_title.lock() {
+            *guard = title.into();
+        }
+    }
+
+    pub fn set_scanning_active(&self, active: bool) {
+        self.scanning_active.store(active, Ordering::Relaxed);
+    }
+
+    /// В реальном времени наращивает живой знаменатель (`total`) и суммарный вес в байтах по мере обхода папок и архивов.
+    pub fn add_discovered(&self, files_delta: usize, bytes_delta: u64) {
+        if files_delta > 0 {
+            self.total.fetch_add(files_delta, Ordering::Relaxed);
+        }
+        if bytes_delta > 0 {
+            self.total_bytes.fetch_add(bytes_delta, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_total_exact(&self, total_files: usize, total_bytes: u64) {
+        self.total.store(total_files, Ordering::Relaxed);
+        self.total_bytes.store(total_bytes, Ordering::Relaxed);
     }
 
     pub fn inc(&self) {
@@ -63,6 +142,50 @@ impl ImportProgressTracker {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        if let Ok(mut gate) = self.pause_gate.lock() {
+            gate.paused_info = None;
+            gate.decision = Some(ImportResumeDecision::Cancel);
+            self.pause_cv.notify_all();
+        }
+    }
+
+    /// Приостанавливает сканер после полного подсчёта объёма (> порога) и ждёт выбора пользователя в UI.
+    pub fn request_pause_and_wait(&self, info: ImportPauseInfo) -> ImportResumeDecision {
+        let Ok(mut gate) = self.pause_gate.lock() else {
+            return ImportResumeDecision::Cancel;
+        };
+        if self.is_cancelled() {
+            return ImportResumeDecision::Cancel;
+        }
+        gate.paused_info = Some(info);
+        gate.decision = None;
+
+        while gate.decision.is_none() && !self.is_cancelled() {
+            match self.pause_cv.wait(gate) {
+                Ok(g) => gate = g,
+                Err(poisoned) => gate = poisoned.into_inner(),
+            }
+        }
+
+        let decision = if self.is_cancelled() {
+            ImportResumeDecision::Cancel
+        } else {
+            gate.decision.take().unwrap_or(ImportResumeDecision::Cancel)
+        };
+        gate.paused_info = None;
+        decision
+    }
+
+    /// Передаёт решение пользователя из UI и мгновенно будит приостановленный конвейер импорта.
+    pub fn resolve_pause(&self, decision: ImportResumeDecision) {
+        if decision == ImportResumeDecision::Cancel {
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut gate) = self.pause_gate.lock() {
+            gate.paused_info = None;
+            gate.decision = Some(decision);
+            self.pause_cv.notify_all();
+        }
     }
 
     pub fn snapshot(&self) -> (String, usize, usize) {
@@ -75,6 +198,26 @@ impl ImportProgressTracker {
         let total = self.total.load(Ordering::Relaxed);
         (title, done, total)
     }
+
+    pub fn detailed_snapshot(&self) -> ImportProgressSnapshot {
+        let (phase_title, processed, total) = self.snapshot();
+        let total_bytes = self.total_bytes.load(Ordering::Relaxed);
+        let scanning_active = self.scanning_active.load(Ordering::Relaxed);
+        let paused_scope = self
+            .pause_gate
+            .lock()
+            .ok()
+            .and_then(|g| g.paused_info.clone());
+
+        ImportProgressSnapshot {
+            phase_title,
+            processed,
+            total,
+            total_bytes,
+            scanning_active,
+            paused_scope,
+        }
+    }
 }
 
 /// Подготовленный ассет для добавления на бесконечный холст (тяжёлый исходный буфер уже освобождён, остаётся только `LodPyramid`).
@@ -84,6 +227,7 @@ pub struct PreparedCanvasAsset {
     pub original_dims: (u32, u32),
     pub file_size_bytes: u64,
     pub lod: Arc<LodPyramid>,
+    pub dedup_fp: DedupFingerprint,
 }
 
 /// Итог пакетного импорта файлов, папок и архивов на холст.
@@ -91,193 +235,665 @@ pub struct PreparedCanvasAsset {
 pub struct BatchImportOutcome {
     pub assets: Vec<PreparedCanvasAsset>,
     pub skipped_duplicates: usize,
+    pub skipped_by_limit: usize,
     pub failed_count: usize,
     pub registry: DedupRegistry,
 }
 
-/// Пакетно импортирует любые комбинации файлов, папок и архивов (`ZIP`, `7z`, `RAR`, `TAR`, `TAR.GZ`) без внешнего трекера.
-pub fn import_paths_to_canvas_blocking(
+/// Единица работы, передаваемая от быстрого потока-сканера к пулу параллельного чтения и декодирования.
+enum StreamWorkUnit {
+    DiskFile {
+        seq: usize,
+        path: PathBuf,
+    },
+    PurBlob {
+        seq: usize,
+        stem: String,
+        blob_idx: usize,
+        ext: &'static str,
+        bytes: Vec<u8>,
+    },
+    /// Группа разрешённых отдельных записей из одного архива (потоково читается за один проход без потери целого архива).
+    ArchiveEntries {
+        archive: PathBuf,
+        entries: Vec<(usize, String)>,
+    },
+}
+
+/// Отложенная отдельная картинка (после превышения порога авто-паузы 8 ГБ), хранящаяся до решения пользователя.
+enum DeferredImageItem {
+    DiskFile {
+        seq: usize,
+        path: PathBuf,
+        size_bytes: u64,
+    },
+    ArchiveEntry {
+        seq: usize,
+        archive: PathBuf,
+        entry: String,
+        size_bytes: u64,
+    },
+    PurBlob {
+        seq: usize,
+        stem: String,
+        blob_idx: usize,
+        ext: &'static str,
+        bytes: Vec<u8>,
+    },
+}
+
+impl DeferredImageItem {
+    fn size_bytes(&self) -> u64 {
+        match self {
+            DeferredImageItem::DiskFile { size_bytes, .. }
+            | DeferredImageItem::ArchiveEntry { size_bytes, .. } => *size_bytes,
+            DeferredImageItem::PurBlob { bytes, .. } => bytes.len() as u64,
+        }
+    }
+}
+
+/// Совместимая обёртка с порогом авто-паузы по умолчанию (8 ГБ).
+pub fn import_paths_to_canvas_with_progress_blocking(
     paths: Vec<PathBuf>,
     dedup_mode: DedupMode,
     registry: DedupRegistry,
+    tracker: Option<&ImportProgressTracker>,
 ) -> BatchImportOutcome {
-    import_paths_to_canvas_with_progress_blocking(paths, dedup_mode, registry, None)
+    import_paths_to_canvas_with_options_blocking(
+        paths,
+        dedup_mode,
+        registry,
+        tracker,
+        DEFAULT_IMPORT_PAUSE_THRESHOLD_BYTES,
+    )
 }
 
-/// Многопоточный пакетный импорт на всех ядрах CPU (`rayon`) с фильтрацией точных (`BLAKE3`) и визуальных (`2D-DCT pHash`) дублей,
-/// рекурсивным обходом вложенных подпапок и живым отчётом о прогрессе.
-pub fn import_paths_to_canvas_with_progress_blocking(
+/// Высокоскоростной параллельный потоковый импорт:
+/// 1. Поток-сканер бежит по папкам, оглавлениям архивов (`ZIP`/`7z`/`TAR`/`RAR`) и `.pur`, в реальном времени
+///    наращивая живой знаменатель (`total`) и общий вес (`total_bytes`) — без ступенек по 128 и без автопропуска крупных файлов.
+/// 2. Одновременно пул `rayon` подхватывает найденные картинки микро-пачками, параллельно читает с диска, считает `BLAKE3`,
+///    декодирует `256 px` LOD и `pHash` на всех ядрах CPU.
+/// 3. Если суммарный объём превышает `pause_threshold_bytes` (по умолчанию 8 ГБ), конвейер мягко ставится на паузу
+///    на границе конкретной картинки (не выбрасывая архивы и папки целиком), добегает лёгкое оглавление до конца и ждёт выбора пользователя.
+pub fn import_paths_to_canvas_with_options_blocking(
     paths: Vec<PathBuf>,
     dedup_mode: DedupMode,
     mut registry: DedupRegistry,
     tracker: Option<&ImportProgressTracker>,
+    pause_threshold_bytes: u64,
 ) -> BatchImportOutcome {
     if let Some(t) = tracker {
-        t.set_phase("Сканирование папок и архивов...", 0);
+        t.set_phase("Потоковый импорт...", 0);
+        t.total_bytes.store(0, Ordering::Relaxed);
+        t.set_scanning_active(true);
     }
 
-    let mut expanded_targets = Vec::new();
-    for p in paths {
-        if tracker.map_or(false, |t| t.is_cancelled()) {
-            break;
-        }
-        collect_importable_paths(&p, &mut expanded_targets);
-    }
+    let threshold = pause_threshold_bytes.max(1);
+    let (tx, rx) = mpsc::sync_channel::<StreamWorkUnit>(STREAM_CHANNEL_CAPACITY);
 
-    let mut assets = Vec::new();
-    let mut skipped_duplicates = 0usize;
+    let skipped_by_limit = AtomicUsize::new(0);
+    let final_cap_limit = Mutex::new(None::<usize>);
+    let scanner_failed = AtomicUsize::new(0);
+    let was_cancelled_on_pause = AtomicBool::new(false);
+
+    let mut decoded_seq_results: Vec<(usize, PreparedCanvasAsset)> = Vec::new();
     let mut failed_count = 0usize;
-    let mut pending_candidates: Vec<(MediaSource, Arc<Vec<u8>>)> = Vec::new();
 
-    for target in expanded_targets {
-        if tracker.map_or(false, |t| t.is_cancelled()) {
-            break;
-        }
+    std::thread::scope(|scope| {
+        let tx_scan = tx;
+        let cap_ref = &final_cap_limit;
+        let skip_lim_ref = &skipped_by_limit;
+        let scan_fail_ref = &scanner_failed;
+        let cancel_pause_ref = &was_cancelled_on_pause;
 
-        if is_supported_archive_path(&target) {
-            let res = stream_archive_images(&target, |source, bytes_arc| {
+        // Поток А: сверхбыстрый сканер оглавлений с живым знаменателем и поэкземплярной отсечкой > 8 ГБ
+        scope.spawn(move || {
+            let mut next_seq = 0usize;
+            let mut admitted_count = 0usize;
+            let mut admitted_bytes = 0u64;
+            let mut total_bytes_seen = 0u64;
+            let mut pause_triggered = false;
+            let mut deferred: Vec<DeferredImageItem> = Vec::new();
+
+            let mut walk_queue: Vec<PathBuf> = Vec::new();
+            for p in paths {
                 if tracker.map_or(false, |t| t.is_cancelled()) {
-                    return false;
+                    break;
                 }
-                if registry.accept_raw_bytes(dedup_mode, &bytes_arc) {
-                    pending_candidates.push((source, bytes_arc));
-                } else {
-                    skipped_duplicates += 1;
-                }
-                true
-            });
-            if res.is_err() {
-                failed_count += 1;
+                collect_importable_paths(&p, &mut walk_queue);
             }
-        } else if detect_project_kind(&target) == Some(ProjectFileKind::PureRefPur) {
-            match std::fs::read(&target) {
-                Ok(raw_pur) => {
-                    let carved = carve_embedded_images_from_pur(&raw_pur);
-                    if carved.is_empty() {
-                        failed_count += 1;
+
+            for target in walk_queue {
+                if tracker.map_or(false, |t| t.is_cancelled()) {
+                    break;
+                }
+
+                if is_supported_archive_path(&target) {
+                    match list_archive_images_with_sizes(&target) {
+                        Ok(metas) => {
+                            let mut admit_for_archive: Vec<(usize, String)> = Vec::new();
+                            for meta in metas {
+                                if tracker.map_or(false, |t| t.is_cancelled()) {
+                                    break;
+                                }
+                                let seq = next_seq;
+                                next_seq += 1;
+                                let sz = meta.size_bytes;
+                                total_bytes_seen = total_bytes_seen.saturating_add(sz);
+                                if let Some(t) = tracker {
+                                    t.add_discovered(1, sz);
+                                }
+
+                                // Никогда не выбрасываем архив целиком: если превысили порог,
+                                // уже поместившиеся записи архива идут в работу, а хвост ждёт решения в `deferred`.
+                                let can_admit = !pause_triggered
+                                    && (admitted_count == 0
+                                        || admitted_bytes.saturating_add(sz) <= threshold);
+                                if can_admit {
+                                    admitted_count += 1;
+                                    admitted_bytes = admitted_bytes.saturating_add(sz);
+                                    admit_for_archive.push((seq, meta.entry));
+                                } else {
+                                    pause_triggered = true;
+                                    deferred.push(DeferredImageItem::ArchiveEntry {
+                                        seq,
+                                        archive: target.clone(),
+                                        entry: meta.entry,
+                                        size_bytes: sz,
+                                    });
+                                }
+                            }
+                            if !admit_for_archive.is_empty()
+                                && !tracker.map_or(false, |t| t.is_cancelled())
+                            {
+                                let _ = tx_scan.send(StreamWorkUnit::ArchiveEntries {
+                                    archive: target,
+                                    entries: admit_for_archive,
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            scan_fail_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else if detect_project_kind(&target) == Some(ProjectFileKind::PureRefPur) {
+                    match std::fs::read(&target) {
+                        Ok(raw_pur) => {
+                            let carved = carve_embedded_images_from_pur(&raw_pur);
+                            if carved.is_empty() {
+                                scan_fail_ref.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                let stem = target
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("pur")
+                                    .to_string();
+                                for (blob_idx, (ext, img_bytes)) in carved.into_iter().enumerate() {
+                                    if tracker.map_or(false, |t| t.is_cancelled()) {
+                                        break;
+                                    }
+                                    let seq = next_seq;
+                                    next_seq += 1;
+                                    let sz = img_bytes.len() as u64;
+                                    total_bytes_seen = total_bytes_seen.saturating_add(sz);
+                                    if let Some(t) = tracker {
+                                        t.add_discovered(1, sz);
+                                    }
+
+                                    let can_admit = !pause_triggered
+                                        && (admitted_count == 0
+                                            || admitted_bytes.saturating_add(sz) <= threshold);
+                                    if can_admit {
+                                        admitted_count += 1;
+                                        admitted_bytes = admitted_bytes.saturating_add(sz);
+                                        if tx_scan
+                                            .send(StreamWorkUnit::PurBlob {
+                                                seq,
+                                                stem: stem.clone(),
+                                                blob_idx,
+                                                ext,
+                                                bytes: img_bytes,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    } else {
+                                        pause_triggered = true;
+                                        deferred.push(DeferredImageItem::PurBlob {
+                                            seq,
+                                            stem: stem.clone(),
+                                            blob_idx,
+                                            ext,
+                                            bytes: img_bytes,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            scan_fail_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else if is_supported_image_path(&target) {
+                    let sz = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+                    let seq = next_seq;
+                    next_seq += 1;
+                    total_bytes_seen = total_bytes_seen.saturating_add(sz);
+                    if let Some(t) = tracker {
+                        t.add_discovered(1, sz);
+                    }
+
+                    let can_admit = !pause_triggered
+                        && (admitted_count == 0
+                            || admitted_bytes.saturating_add(sz) <= threshold);
+                    if can_admit {
+                        admitted_count += 1;
+                        admitted_bytes = admitted_bytes.saturating_add(sz);
+                        if tx_scan
+                            .send(StreamWorkUnit::DiskFile { seq, path: target })
+                            .is_err()
+                        {
+                            break;
+                        }
                     } else {
-                        let stem = target
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("pur");
-                        for (idx, (ext, img_bytes)) in carved.into_iter().enumerate() {
-                            if tracker.map_or(false, |t| t.is_cancelled()) {
-                                break;
+                        pause_triggered = true;
+                        deferred.push(DeferredImageItem::DiskFile {
+                            seq,
+                            path: target,
+                            size_bytes: sz,
+                        });
+                    }
+                }
+            }
+
+            if let Some(t) = tracker {
+                t.set_scanning_active(false);
+                if next_seq > 0 {
+                    t.set_phase_title_only("Декодирование на всех ядрах...");
+                }
+            }
+
+            // Если общий объём превысил порог (8 ГБ) и есть отложенные картинки — запрашиваем решение у пользователя
+            if pause_triggered && !deferred.is_empty() && !tracker.map_or(false, |t| t.is_cancelled())
+            {
+                let decision = if let Some(t) = tracker {
+                    t.set_phase_title_only("Пауза: подтвердите объём загрузки...");
+                    t.request_pause_and_wait(ImportPauseInfo {
+                        total_files: next_seq,
+                        total_bytes: total_bytes_seen,
+                        threshold_bytes: threshold,
+                        already_admitted: admitted_count,
+                        fits_in_threshold_files: admitted_count.max(1),
+                    })
+                } else {
+                    ImportResumeDecision::LoadAll
+                };
+
+                match decision {
+                    ImportResumeDecision::Cancel => {
+                        cancel_pause_ref.store(true, Ordering::Relaxed);
+                    }
+                    ImportResumeDecision::LoadAll => {
+                        if let Some(t) = tracker {
+                            t.set_phase_title_only("Декодирование всей подборки...");
+                        }
+                        flush_deferred_items(deferred, &tx_scan, tracker);
+                    }
+                    ImportResumeDecision::LimitToThresholdBytes => {
+                        let skipped = deferred.len();
+                        skip_lim_ref.store(skipped, Ordering::Relaxed);
+                        if let Some(t) = tracker {
+                            t.set_phase_title_only("Завершение загрузки в пределах лимита...");
+                            t.set_total_exact(admitted_count, admitted_bytes);
+                        }
+                    }
+                    ImportResumeDecision::LimitToFirstCount(max_n) => {
+                        let target_total = max_n.max(1);
+                        if target_total <= admitted_count {
+                            let skipped = next_seq.saturating_sub(target_total);
+                            skip_lim_ref.store(skipped, Ordering::Relaxed);
+                            if let Ok(mut guard) = cap_ref.lock() {
+                                *guard = Some(target_total);
                             }
-                            if !registry.accept_raw_bytes(dedup_mode, &img_bytes) {
-                                skipped_duplicates += 1;
-                                continue;
+                            if let Some(t) = tracker {
+                                t.set_phase_title_only("Завершение загрузки...");
+                                t.set_total_exact(admitted_count, admitted_bytes);
                             }
-                            let label = format!("{}_{:03}.{}", stem, idx + 1, ext);
-                            let arc_bytes = Arc::new(img_bytes.clone());
-                            let src = register_embedded_asset(label, ext.to_string(), img_bytes);
-                            pending_candidates.push((src, arc_bytes));
+                        } else {
+                            let need_more = target_total - admitted_count;
+                            let take_count = need_more.min(deferred.len());
+                            let skipped = deferred.len().saturating_sub(take_count);
+                            skip_lim_ref.store(skipped, Ordering::Relaxed);
+
+                            let extra_bytes: u64 = deferred
+                                .iter()
+                                .take(take_count)
+                                .map(DeferredImageItem::size_bytes)
+                                .sum();
+                            let to_send: Vec<DeferredImageItem> =
+                                deferred.into_iter().take(take_count).collect();
+                            if let Some(t) = tracker {
+                                t.set_phase_title_only("Декодирование выбранных фото...");
+                                t.set_total_exact(
+                                    admitted_count + take_count,
+                                    admitted_bytes.saturating_add(extra_bytes),
+                                );
+                            }
+                            flush_deferred_items(to_send, &tx_scan, tracker);
                         }
                     }
                 }
-                Err(_) => {
-                    failed_count += 1;
-                }
             }
-        } else if is_supported_image_path(&target) {
-            match std::fs::read(&target) {
-                Ok(bytes) => {
-                    if registry.accept_raw_bytes(dedup_mode, &bytes) {
-                        pending_candidates
-                            .push((MediaSource::DiskFile(target), Arc::new(bytes)));
-                    } else {
-                        skipped_duplicates += 1;
-                    }
-                }
-                Err(_) => {
-                    failed_count += 1;
-                }
-            }
-        }
+            // drop(tx_scan) закрывает канал и мягко завершает Поток Б
+        });
 
-        // Чтобы не держать сотни мегабайт сырых файлов в RAM на гигантских папках/архивах,
-        // декодируем накопленные чанки по 64 кадра параллельно на всех ядрах CPU!
-        if pending_candidates.len() >= PARALLEL_DECODE_CHUNK_SIZE * 2 {
-            if let Some(t) = tracker {
-                t.add_total(pending_candidates.len());
+        // Поток Б (текущий): мгновенно забирает элементы по мере поступления и параллельно декодирует их на всех ядрах CPU
+        let mut pending_standalone: Vec<StreamWorkUnit> = Vec::with_capacity(STREAM_DECODE_BATCH_SIZE);
+
+        loop {
+            if tracker.map_or(false, |t| t.is_cancelled()) {
+                break;
             }
-            decode_candidate_chunk_parallel(
-                &mut pending_candidates,
-                dedup_mode,
-                &mut registry,
-                &mut assets,
-                &mut skipped_duplicates,
-                &mut failed_count,
-                tracker,
-            );
+            let first = match rx.recv() {
+                Ok(u) => u,
+                Err(_) => break,
+            };
+
+            let mut archive_units: Vec<(PathBuf, Vec<(usize, String)>)> = Vec::new();
+            match first {
+                StreamWorkUnit::ArchiveEntries { archive, entries } => {
+                    archive_units.push((archive, entries));
+                }
+                other => pending_standalone.push(other),
+            }
+
+            // Неблокирующе добираем до 16 уже готовых элементов без ожидания сканера
+            while pending_standalone.len() < STREAM_DECODE_BATCH_SIZE {
+                match rx.try_recv() {
+                    Ok(StreamWorkUnit::ArchiveEntries { archive, entries }) => {
+                        archive_units.push((archive, entries));
+                    }
+                    Ok(other) => pending_standalone.push(other),
+                    Err(_) => break,
+                }
+            }
+
+            if !pending_standalone.is_empty() {
+                let batch = std::mem::take(&mut pending_standalone);
+                decode_standalone_batch_parallel(
+                    batch,
+                    tracker,
+                    &mut decoded_seq_results,
+                    &mut failed_count,
+                );
+            }
+
+            for (archive_path, entries) in archive_units {
+                if tracker.map_or(false, |t| t.is_cancelled()) {
+                    break;
+                }
+                decode_archive_entries_streaming_parallel(
+                    &archive_path,
+                    entries,
+                    tracker,
+                    &mut decoded_seq_results,
+                    &mut failed_count,
+                );
+            }
         }
+    });
+
+    if tracker.map_or(false, |t| t.is_cancelled()) || was_cancelled_on_pause.load(Ordering::Relaxed)
+    {
+        return BatchImportOutcome {
+            assets: Vec::new(),
+            skipped_duplicates: 0,
+            skipped_by_limit: 0,
+            failed_count: 0,
+            registry,
+        };
     }
 
-    if !pending_candidates.is_empty() && !tracker.map_or(false, |t| t.is_cancelled()) {
-        if let Some(t) = tracker {
-            let (_, done_so_far, total_so_far) = t.snapshot();
-            if total_so_far == 0 && done_so_far == 0 {
-                t.set_phase(
-                    "Декодирование и сборка LOD-пирамиды...",
-                    pending_candidates.len(),
-                );
-            } else {
-                t.add_total(pending_candidates.len());
+    // Восстанавливаем естественный порядок Проводника/архивов и выполняем детерминированную фильтрацию дублей
+    decoded_seq_results.sort_by_key(|(seq, _)| *seq);
+
+    let cap_opt = final_cap_limit.lock().ok().and_then(|g| *g);
+    let mut assets = Vec::with_capacity(decoded_seq_results.len());
+    let mut skipped_duplicates = 0usize;
+
+    for (_seq, prepared) in decoded_seq_results {
+        if let Some(cap) = cap_opt {
+            if assets.len() >= cap {
+                break;
             }
         }
-        decode_candidate_chunk_parallel(
-            &mut pending_candidates,
-            dedup_mode,
-            &mut registry,
-            &mut assets,
-            &mut skipped_duplicates,
-            &mut failed_count,
-            tracker,
-        );
+        if !registry.accept_fingerprint(dedup_mode, prepared.dedup_fp) {
+            skipped_duplicates += 1;
+            continue;
+        }
+        assets.push(prepared);
     }
 
     BatchImportOutcome {
         assets,
         skipped_duplicates,
-        failed_count,
+        skipped_by_limit: skipped_by_limit.load(Ordering::Relaxed),
+        failed_count: failed_count + scanner_failed.load(Ordering::Relaxed),
         registry,
     }
 }
 
-fn decode_candidate_chunk_parallel(
-    candidates: &mut Vec<(MediaSource, Arc<Vec<u8>>)>,
-    dedup_mode: DedupMode,
-    registry: &mut DedupRegistry,
-    assets: &mut Vec<PreparedCanvasAsset>,
-    skipped_duplicates: &mut usize,
-    failed_count: &mut usize,
+/// Отправляет отложенные отдельные картинки в рабочий канал, объединяя подряд идущие записи одного архива
+/// в один эффективный потоковый проход `ArchiveEntries`.
+fn flush_deferred_items(
+    items: Vec<DeferredImageItem>,
+    tx: &mpsc::SyncSender<StreamWorkUnit>,
     tracker: Option<&ImportProgressTracker>,
 ) {
-    let drained: Vec<(MediaSource, Arc<Vec<u8>>)> = std::mem::take(candidates);
-    for chunk in drained.chunks(PARALLEL_DECODE_CHUNK_SIZE) {
+    let mut active_archive: Option<(PathBuf, Vec<(usize, String)>)> = None;
+
+    let flush_archive = |slot: &mut Option<(PathBuf, Vec<(usize, String)>)>| -> bool {
+        if let Some((archive, entries)) = slot.take() {
+            if !entries.is_empty() {
+                return tx
+                    .send(StreamWorkUnit::ArchiveEntries { archive, entries })
+                    .is_ok();
+            }
+        }
+        true
+    };
+
+    for item in items {
         if tracker.map_or(false, |t| t.is_cancelled()) {
             break;
         }
+        match item {
+            DeferredImageItem::ArchiveEntry {
+                seq,
+                archive,
+                entry,
+                ..
+            } => {
+                let same_archive = active_archive
+                    .as_ref()
+                    .map_or(false, |(p, _)| p == &archive);
+                if same_archive {
+                    if let Some((_, ref mut list)) = active_archive {
+                        list.push((seq, entry));
+                    }
+                } else {
+                    if !flush_archive(&mut active_archive) {
+                        break;
+                    }
+                    active_archive = Some((archive, vec![(seq, entry)]));
+                }
+            }
+            DeferredImageItem::DiskFile { seq, path, .. } => {
+                if !flush_archive(&mut active_archive) {
+                    break;
+                }
+                if tx.send(StreamWorkUnit::DiskFile { seq, path }).is_err() {
+                    break;
+                }
+            }
+            DeferredImageItem::PurBlob {
+                seq,
+                stem,
+                blob_idx,
+                ext,
+                bytes,
+            } => {
+                if !flush_archive(&mut active_archive) {
+                    break;
+                }
+                if tx
+                    .send(StreamWorkUnit::PurBlob {
+                        seq,
+                        stem,
+                        blob_idx,
+                        ext,
+                        bytes,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
 
-        let decoded_batch: Vec<Option<Result<PreparedCanvasAsset, ()>>> = chunk
-            .par_iter()
-            .map(|(source, bytes_arc)| {
+    let _ = flush_archive(&mut active_archive);
+}
+
+fn decode_raw_bytes_to_prepared(
+    source: MediaSource,
+    bytes: &[u8],
+) -> anyhow::Result<PreparedCanvasAsset> {
+    let ext = source.extension_lower();
+    let (orig_dims, scaled_bmp) = decode_for_canvas_lod(&ext, bytes)?;
+    let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
+    let exact_hash = Some(compute_blake3(bytes));
+    let visual_phash = if lod.thumb_bmp.width > 0 && lod.thumb_bmp.height > 0 {
+        Some(compute_dct_phash(
+            &lod.thumb_bmp.rgba,
+            lod.thumb_bmp.width,
+            lod.thumb_bmp.height,
+        ))
+    } else {
+        None
+    };
+    Ok(PreparedCanvasAsset {
+        source,
+        original_dims: orig_dims,
+        file_size_bytes: bytes.len() as u64,
+        lod,
+        dedup_fp: DedupFingerprint {
+            exact_hash,
+            visual_phash,
+        },
+    })
+}
+
+fn decode_standalone_batch_parallel(
+    batch: Vec<StreamWorkUnit>,
+    tracker: Option<&ImportProgressTracker>,
+    out_results: &mut Vec<(usize, PreparedCanvasAsset)>,
+    failed_count: &mut usize,
+) {
+    let results: Vec<Option<Result<(usize, PreparedCanvasAsset), ()>>> = batch
+        .into_par_iter()
+        .map(|unit| {
+            if tracker.map_or(false, |t| t.is_cancelled()) {
+                return None;
+            }
+            let res = match unit {
+                StreamWorkUnit::DiskFile { seq, path } => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let src = MediaSource::DiskFile(path);
+                        decode_raw_bytes_to_prepared(src, &bytes)
+                            .map(|p| (seq, p))
+                            .map_err(|_| ())
+                    }
+                    Err(_) => Err(()),
+                },
+                StreamWorkUnit::PurBlob {
+                    seq,
+                    stem,
+                    blob_idx,
+                    ext,
+                    bytes,
+                } => {
+                    let label = format!("{}_{:03}.{}", stem, blob_idx + 1, ext);
+                    let probe = decode_raw_bytes_to_prepared(
+                        MediaSource::Embedded {
+                            id: 0,
+                            label: label.clone(),
+                            ext: ext.to_string(),
+                        },
+                        &bytes,
+                    );
+                    match probe {
+                        Ok(mut prepared) => {
+                            prepared.source =
+                                register_embedded_asset(label, ext.to_string(), bytes);
+                            Ok((seq, prepared))
+                        }
+                        Err(_) => Err(()),
+                    }
+                }
+                StreamWorkUnit::ArchiveEntries { .. } => Err(()),
+            };
+            if let Some(t) = tracker {
+                t.inc();
+            }
+            Some(res)
+        })
+        .collect();
+
+    for item in results.into_iter().flatten() {
+        match item {
+            Ok(pair) => out_results.push(pair),
+            Err(()) => *failed_count += 1,
+        }
+    }
+}
+
+fn decode_archive_entries_streaming_parallel(
+    archive_path: &Path,
+    entries: Vec<(usize, String)>,
+    tracker: Option<&ImportProgressTracker>,
+    out_results: &mut Vec<(usize, PreparedCanvasAsset)>,
+    failed_count: &mut usize,
+) {
+    let mut seq_by_entry: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    let mut allowed: HashSet<String> = HashSet::with_capacity(entries.len());
+    for (seq, name) in entries {
+        seq_by_entry.insert(name.clone(), seq);
+        allowed.insert(name);
+    }
+    let expected_total = allowed.len();
+    let mut streamed_seen = 0usize;
+
+    let mut chunk_buf: Vec<(usize, MediaSource, Arc<Vec<u8>>)> =
+        Vec::with_capacity(STREAM_DECODE_BATCH_SIZE);
+
+    let flush_chunk = |buf: &mut Vec<(usize, MediaSource, Arc<Vec<u8>>)>,
+                       out: &mut Vec<(usize, PreparedCanvasAsset)>,
+                       fails: &mut usize| {
+        if buf.is_empty() {
+            return;
+        }
+        let drained = std::mem::take(buf);
+        let decoded: Vec<Option<Result<(usize, PreparedCanvasAsset), ()>>> = drained
+            .into_par_iter()
+            .map(|(seq, src, bytes_arc)| {
                 if tracker.map_or(false, |t| t.is_cancelled()) {
                     return None;
                 }
-                let ext = source.extension_lower();
-                let res = match decode_for_canvas_lod(&ext, bytes_arc) {
-                    Ok((orig_dims, scaled_bmp)) => {
-                        let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
-                        Ok(PreparedCanvasAsset {
-                            source: source.clone(),
-                            original_dims: orig_dims,
-                            file_size_bytes: bytes_arc.len() as u64,
-                            lod,
-                        })
-                    }
-                    Err(_) => Err(()),
-                };
+                let res = decode_raw_bytes_to_prepared(src, &bytes_arc)
+                    .map(|p| (seq, p))
+                    .map_err(|_| ());
                 if let Some(t) = tracker {
                     t.inc();
                 }
@@ -285,31 +901,40 @@ fn decode_candidate_chunk_parallel(
             })
             .collect();
 
-        for item_opt in decoded_batch {
-            let Some(item_res) = item_opt else {
-                continue;
-            };
-            match item_res {
-                Ok(prepared) => {
-                    let ref_bmp = prepared
-                        .lod
-                        .preview_bmp
-                        .as_ref()
-                        .unwrap_or(&prepared.lod.thumb_bmp);
-                    if !registry.accept_decoded_rgba(
-                        dedup_mode,
-                        &ref_bmp.rgba,
-                        ref_bmp.width,
-                        ref_bmp.height,
-                    ) {
-                        *skipped_duplicates += 1;
-                        continue;
-                    }
-                    assets.push(prepared);
-                }
-                Err(()) => {
-                    *failed_count += 1;
-                }
+        for r in decoded.into_iter().flatten() {
+            match r {
+                Ok(pair) => out.push(pair),
+                Err(()) => *fails += 1,
+            }
+        }
+    };
+
+    let res = stream_archive_selected_images(archive_path, Some(&allowed), |source, bytes_arc| {
+        if tracker.map_or(false, |t| t.is_cancelled()) {
+            return false;
+        }
+        let seq = match &source {
+            MediaSource::ArchiveEntry { entry, .. } => {
+                seq_by_entry.get(entry).copied().unwrap_or(usize::MAX)
+            }
+            _ => usize::MAX,
+        };
+        streamed_seen += 1;
+        chunk_buf.push((seq, source, bytes_arc));
+        if chunk_buf.len() >= STREAM_DECODE_BATCH_SIZE {
+            flush_chunk(&mut chunk_buf, out_results, failed_count);
+        }
+        true
+    });
+
+    flush_chunk(&mut chunk_buf, out_results, failed_count);
+
+    if res.is_err() {
+        let missing = expected_total.saturating_sub(streamed_seen);
+        *failed_count += missing.max(1);
+        if let Some(t) = tracker {
+            for _ in 0..missing {
+                t.inc();
             }
         }
     }
@@ -325,7 +950,14 @@ pub fn prepare_single_source_blocking(
         return (None, false, registry);
     };
 
-    if !registry.accept_raw_bytes(dedup_mode, &bytes) {
+    let exact_hash = compute_blake3(&bytes);
+    if !registry.accept_fingerprint(
+        dedup_mode,
+        DedupFingerprint {
+            exact_hash: Some(exact_hash),
+            visual_phash: None,
+        },
+    ) {
         return (None, true, registry);
     }
 
@@ -334,21 +966,36 @@ pub fn prepare_single_source_blocking(
         return (None, false, registry);
     };
 
-    if !registry.accept_decoded_rgba(
+    let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
+    let visual_phash = if lod.thumb_bmp.width > 0 && lod.thumb_bmp.height > 0 {
+        Some(compute_dct_phash(
+            &lod.thumb_bmp.rgba,
+            lod.thumb_bmp.width,
+            lod.thumb_bmp.height,
+        ))
+    } else {
+        None
+    };
+
+    if !registry.accept_fingerprint(
         dedup_mode,
-        &scaled_bmp.rgba,
-        scaled_bmp.width,
-        scaled_bmp.height,
+        DedupFingerprint {
+            exact_hash: None,
+            visual_phash,
+        },
     ) {
         return (None, true, registry);
     }
 
-    let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
     let asset = PreparedCanvasAsset {
         source,
         original_dims: orig_dims,
         file_size_bytes: bytes.len() as u64,
         lod,
+        dedup_fp: DedupFingerprint {
+            exact_hash: Some(exact_hash),
+            visual_phash,
+        },
     };
 
     (Some(asset), false, registry)
@@ -367,9 +1014,17 @@ pub fn import_clipboard_to_canvas_blocking(
     let rgba = img.bytes.into_owned();
     let byte_len = rgba.len() as u64;
 
-    if !registry.accept_raw_bytes(dedup_mode, &rgba)
-        || !registry.accept_decoded_rgba(dedup_mode, &rgba, width, height)
-    {
+    let exact_hash = compute_blake3(&rgba);
+    let visual_phash = if width > 0 && height > 0 {
+        Some(compute_dct_phash(&rgba, width, height))
+    } else {
+        None
+    };
+    let fp = DedupFingerprint {
+        exact_hash: Some(exact_hash),
+        visual_phash,
+    };
+    if !registry.accept_fingerprint(dedup_mode, fp) {
         return Ok((None, true, registry));
     }
 
@@ -389,17 +1044,38 @@ pub fn import_clipboard_to_canvas_blocking(
         original_dims: (width, height),
         file_size_bytes: byte_len,
         lod,
+        dedup_fp: fp,
     };
 
     Ok((Some(asset), false, registry))
 }
 
-/// Подгружает полный оригинал текстуры (`LOD Level 2`) по требованию, когда пользователь сильно приблизил участок холста.
-pub fn decode_full_res_handle_blocking(source: MediaSource) -> anyhow::Result<Handle> {
-    let bytes = source.read_bytes()?;
-    let ext = source.extension_lower();
-    let bmp = decode_static_image(&ext, &bytes)?;
-    Ok(bmp.into_handle())
+/// Подгружает по требованию текстуру нужного уровня детализации (`Preview1024`, трансформированный `Preview1024`
+/// или полный оригинал `FullRes`) строго для видимых на экране карточек.
+pub fn decode_lod_upgrade_blocking(req: LodUpgradeRequest) -> anyhow::Result<Handle> {
+    let bytes = req.source.read_bytes()?;
+    let ext = req.source.extension_lower();
+    match req.target {
+        LodUpgradeTarget::Preview1024 => {
+            let (_, bmp) = decode_for_canvas_lod_max(&ext, &bytes, 1024)?;
+            Ok(bmp.into_handle())
+        }
+        LodUpgradeTarget::TransformedPreview1024 => {
+            let (_, bmp) = decode_for_canvas_lod_max(&ext, &bytes, 1024)?;
+            let transformed = apply_nondestructive_transform(
+                &bmp,
+                req.crop_uv,
+                req.flip_x,
+                req.flip_y,
+                req.rotation_deg,
+            );
+            Ok(transformed.into_handle())
+        }
+        LodUpgradeTarget::FullRes => {
+            let bmp = decode_static_image(&ext, &bytes)?;
+            Ok(bmp.into_handle())
+        }
+    }
 }
 
 /// Рекурсивно разворачивает папки и все вложенные подпапки в естественном порядке Проводника Windows,
@@ -474,6 +1150,17 @@ mod tests {
     use super::*;
     use image::codecs::png::PngEncoder;
     use image::{ColorType, ImageEncoder};
+    use std::io::Write;
+    use std::time::Duration;
+
+    fn make_test_png(val: u8) -> Vec<u8> {
+        let rgba = vec![val; 16 * 16 * 4];
+        let mut buf = Vec::new();
+        PngEncoder::new(&mut buf)
+            .write_image(&rgba, 16, 16, ColorType::Rgba8.into())
+            .unwrap();
+        buf
+    }
 
     #[test]
     fn test_parallel_recursive_folder_import_with_progress_and_dedup() {
@@ -482,17 +1169,8 @@ mod tests {
         std::fs::create_dir_all(base.join("sub_a")).unwrap();
         std::fs::create_dir_all(base.join("sub_b").join("nested")).unwrap();
 
-        let make_png = |val: u8| -> Vec<u8> {
-            let rgba = vec![val; 16 * 16 * 4];
-            let mut buf = Vec::new();
-            PngEncoder::new(&mut buf)
-                .write_image(&rgba, 16, 16, ColorType::Rgba8.into())
-                .unwrap();
-            buf
-        };
-
-        let png1 = make_png(120);
-        let png2 = make_png(210);
+        let png1 = make_test_png(120);
+        let png2 = make_test_png(210);
         std::fs::write(base.join("root.png"), &png1).unwrap();
         // Точная копия во вложенной папке должна быть отсеяна при ExactOnly
         std::fs::write(base.join("sub_a").join("dup.png"), &png1).unwrap();
@@ -508,10 +1186,118 @@ mod tests {
 
         assert_eq!(outcome.assets.len(), 2);
         assert_eq!(outcome.skipped_duplicates, 1);
+        assert_eq!(outcome.skipped_by_limit, 0);
         assert_eq!(outcome.failed_count, 0);
-        let (_, done, total) = tracker.snapshot();
-        assert_eq!(done, 2);
-        assert_eq!(total, 2);
+        let snap = tracker.detailed_snapshot();
+        assert_eq!(snap.total, 3);
+        assert_eq!(snap.processed, 3);
+        assert!(!snap.scanning_active);
+        assert!(snap.total_bytes >= (png1.len() * 2 + png2.len()) as u64);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_streaming_import_auto_pause_slices_archive_by_image_not_whole_container() {
+        let base = std::env::temp_dir().join("refloupe_importer_pause_archive_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let zip_path = base.join("pack.zip");
+        let png_a = make_test_png(40);
+        let png_b = make_test_png(80);
+        let png_c = make_test_png(120);
+        let png_d = make_test_png(160);
+        let single_len = png_a.len() as u64;
+
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("01.png", &png_a),
+                ("02.png", &png_b),
+                ("03.png", &png_c),
+                ("04.png", &png_d),
+            ] {
+                writer.start_file(name, opts).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        // Порог ровно на 2 картинки внутри архива: архив НЕ должен отлететь целиком — первые 2 картинки обязаны загрузиться!
+        let threshold_bytes = single_len * 2 + 16;
+        let tracker = ImportProgressTracker::new("Тест паузы архива");
+        let tracker_ui = Arc::clone(&tracker);
+
+        let ui_handle = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let snap = tracker_ui.detailed_snapshot();
+                if let Some(info) = snap.paused_scope {
+                    assert_eq!(info.total_files, 4);
+                    assert_eq!(info.fits_in_threshold_files, 2);
+                    tracker_ui.resolve_pause(ImportResumeDecision::LimitToThresholdBytes);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        });
+
+        let outcome = import_paths_to_canvas_with_options_blocking(
+            vec![zip_path.clone()],
+            DedupMode::Off,
+            DedupRegistry::new(),
+            Some(&tracker),
+            threshold_bytes,
+        );
+
+        assert!(ui_handle.join().unwrap());
+        assert_eq!(outcome.assets.len(), 2);
+        assert_eq!(outcome.skipped_by_limit, 2);
+        assert_eq!(outcome.assets[0].source.display_name(), "01.png");
+        assert_eq!(outcome.assets[1].source.display_name(), "02.png");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_streaming_import_pause_cancel_wakes_immediately() {
+        let base = std::env::temp_dir().join("refloupe_importer_pause_cancel_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let p1 = make_test_png(30);
+        let p2 = make_test_png(90);
+        let p3 = make_test_png(150);
+        std::fs::write(base.join("1.png"), &p1).unwrap();
+        std::fs::write(base.join("2.png"), &p2).unwrap();
+        std::fs::write(base.join("3.png"), &p3).unwrap();
+
+        let tracker = ImportProgressTracker::new("Тест отмены на паузе");
+        let tracker_ui = Arc::clone(&tracker);
+        let ui_handle = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if tracker_ui.detailed_snapshot().paused_scope.is_some() {
+                    tracker_ui.cancel();
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        });
+
+        let outcome = import_paths_to_canvas_with_options_blocking(
+            vec![base.clone()],
+            DedupMode::Off,
+            DedupRegistry::new(),
+            Some(&tracker),
+            1, // Сработает после 1-го файла
+        );
+
+        assert!(ui_handle.join().unwrap());
+        assert!(outcome.assets.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -39,6 +39,14 @@ impl DedupMode {
 /// Порог расстояния Хэмминга (из 64 бит DCT-хэша) для признания двух изображений визуальными дублями.
 pub const DEFAULT_VISUAL_HAMMING_THRESHOLD: u32 = 6;
 
+/// Лёгкий кэшируемый отпечаток карточки (`BLAKE3` + `64-bit pHash`, всего 48 байт),
+/// позволяющий пересобирать реестр анти-дублей после `Backspace` мгновенно в RAM без чтения диска.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DedupFingerprint {
+    pub exact_hash: Option<[u8; 32]>,
+    pub visual_phash: Option<u64>,
+}
+
 /// Реестр уникальных отпечатков текущей сессии / холста.
 #[derive(Debug, Clone)]
 pub struct DedupRegistry {
@@ -105,6 +113,38 @@ impl DedupRegistry {
 
         self.seen_visual.push(phash);
         true
+    }
+
+    /// Проверяет и регистрирует готовый `DedupFingerprint` без повторного чтения диска и пересчёта `pHash`.
+    pub fn accept_fingerprint(&mut self, mode: DedupMode, fp: DedupFingerprint) -> bool {
+        if let Some(exact) = fp.exact_hash {
+            if mode != DedupMode::Off && self.seen_exact.contains(&exact) {
+                return false;
+            }
+        }
+        if mode == DedupMode::ExactAndVisual {
+            if let Some(phash) = fp.visual_phash {
+                if self
+                    .seen_visual
+                    .iter()
+                    .any(|&existing| hamming_distance(existing, phash) <= self.visual_threshold)
+                {
+                    return false;
+                }
+            }
+        }
+        self.register_fingerprint(fp);
+        true
+    }
+
+    /// Регистрирует готовый отпечаток в реестре без проверки на дубль (для O(N) пересборки реестра в RAM).
+    pub fn register_fingerprint(&mut self, fp: DedupFingerprint) {
+        if let Some(exact) = fp.exact_hash {
+            self.seen_exact.insert(exact);
+        }
+        if let Some(phash) = fp.visual_phash {
+            self.seen_visual.push(phash);
+        }
     }
 }
 

@@ -21,9 +21,7 @@ pub enum AnnotationBarAction {
     SetFontSize(f32),
     AdjustFontSize(f32),
     DeleteSelectedAnnotations,
-    EditTextChanged(String),
     CommitTextEdit,
-    CancelTextEdit,
 }
 
 /// Узкая плавающая полоска инструментов Miro над нижним доком (все иконки — чистый вектор `resvg`, ноль `▯`).

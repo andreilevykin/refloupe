@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -55,6 +55,24 @@ pub fn read_embedded_asset(id: u64) -> anyhow::Result<Arc<Vec<u8>>> {
         .get(&id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Встроенный ресурс #{} не найден в памяти", id))
+}
+
+fn retain_embedded_assets_in_map(
+    store: &mut HashMap<u64, Arc<Vec<u8>>>,
+    live_ids: &HashSet<u64>,
+) -> usize {
+    let before = store.len();
+    store.retain(|id, _| live_ids.contains(id));
+    before.saturating_sub(store.len())
+}
+
+/// Освобождает из оперативной памяти все встроенные буферы `.rfb`/`.pur`, на которые больше нет ссылок
+/// (ни на активном Холсте, ни в стеке Undo/Redo, ни в Просмотрщике). Возвращает число удалённых записей.
+pub fn retain_embedded_assets(live_ids: &HashSet<u64>) -> usize {
+    let Ok(mut guard) = embedded_store().write() else {
+        return 0;
+    };
+    retain_embedded_assets_in_map(&mut guard, live_ids)
 }
 
 /// Тип файла проекта.
@@ -159,6 +177,14 @@ pub enum MediaSource {
 }
 
 impl MediaSource {
+    /// Возвращает идентификатор встроенного ресурса в памяти (`Embedded`), если источник хранится в сцене.
+    pub fn embedded_id(&self) -> Option<u64> {
+        match self {
+            MediaSource::Embedded { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Короткое имя кадра для верхней панели.
     pub fn display_name(&self) -> String {
         match self {
@@ -270,5 +296,22 @@ mod tests {
         let bytes = src.read_bytes().unwrap();
         assert_eq!(bytes.as_slice(), &[1, 2, 3, 4]);
         assert_eq!(src.extension_lower(), "png");
+    }
+
+    #[test]
+    fn test_retain_embedded_assets_reclaims_unused_entries() {
+        // Тестируем на изолированном хранилище, чтобы не мешать параллельным тестам .pur / .rfb
+        let mut store: HashMap<u64, Arc<Vec<u8>>> = HashMap::new();
+        store.insert(101, Arc::new(vec![10, 20]));
+        store.insert(202, Arc::new(vec![30, 40]));
+        store.insert(303, Arc::new(vec![50, 60]));
+
+        let mut live = HashSet::new();
+        live.insert(101);
+        let removed = retain_embedded_assets_in_map(&mut store, &live);
+        assert_eq!(removed, 2);
+        assert!(store.contains_key(&101));
+        assert!(!store.contains_key(&202));
+        assert!(!store.contains_key(&303));
     }
 }

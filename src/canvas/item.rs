@@ -7,10 +7,22 @@ use crate::canvas::transform::{
     apply_nondestructive_transform, normalize_degrees, sanitize_crop_uv, snap_angle_degrees,
     transformed_bounding_size, DerivedTransformCache, TransformCacheKey,
 };
+use crate::io::dedup::DedupFingerprint;
 use crate::io::formats::{LodPyramid, RgbaBitmap};
 use crate::io::source::MediaSource;
 
 pub type CanvasItemId = u64;
+
+/// Уровень детализации текстуры, запрашиваемый асинхронно по бюджету VRAM для видимых карточек.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LodUpgradeTarget {
+    /// Чёткое превью `<= 1024 px` для обычной карточки.
+    Preview1024,
+    /// Чёткое превью `<= 1024 px` с применённым `Crop / Rotate / Flip`.
+    TransformedPreview1024,
+    /// Полное разрешение оригинала `1:1` при сильном приближении.
+    FullRes,
+}
 
 /// Элемент изображения на бесконечном холсте.
 /// Хранит лёгкую пирамиду текстур (`256px` / `1024px`) постоянно, подгружает полный оригинал при сильном зуме
@@ -39,10 +51,15 @@ pub struct CanvasItem {
     /// `true`, если внешний файл проекта `.rfb` (`LinkExternal`) временно недоступен на диске:
     /// карточка отображает резервное превью и сохраняет ссылку при следующих сохранениях без потери данных.
     pub missing_source: bool,
-    /// Постоянная пирамида лёгких уровней детализации.
+    /// Кэшированный отпечаток (`BLAKE3` + `pHash`) для мгновенной работы анти-дублей без чтения диска.
+    pub dedup_fp: DedupFingerprint,
+    /// Постоянный лёгкий базовый уровень (`256 px`).
     pub lod: Arc<LodPyramid>,
     /// Кэш производных GPU-текстур для трансформированных карточек.
     pub derived_cache: DerivedTransformCache,
+    /// Среднее превью `<= 1024 px` — подгружается по требованию только для видимых на экране карточек.
+    pub preview_1024: Option<Handle>,
+    pub preview_1024_loading: bool,
     /// Полное оригинальное разрешение — подгружается по требованию только при крупном приближении.
     pub full_res: Option<Handle>,
     pub full_res_loading: bool,
@@ -74,8 +91,11 @@ impl CanvasItem {
             flip_y: false,
             crop_uv: [0.0, 0.0, 1.0, 1.0],
             missing_source: false,
+            dedup_fp: DedupFingerprint::default(),
             lod,
             derived_cache: DerivedTransformCache::default(),
+            preview_1024: None,
+            preview_1024_loading: false,
             full_res: None,
             full_res_loading: false,
         }
@@ -87,7 +107,6 @@ impl CanvasItem {
         self.lod
             .in_memory_original
             .as_deref()
-            .or(self.lod.preview_bmp.as_ref())
             .unwrap_or(&self.lod.thumb_bmp)
     }
 
@@ -164,7 +183,7 @@ impl CanvasItem {
             return;
         }
 
-        if let Some(ref prev_src) = self.lod.preview_bmp {
+        if let Some(ref orig_arc) = self.lod.in_memory_original {
             let need_prev = self
                 .derived_cache
                 .preview_entry
@@ -172,7 +191,7 @@ impl CanvasItem {
                 .map_or(true, |(k, _)| *k != key);
             if need_prev {
                 let bmp = apply_nondestructive_transform(
-                    prev_src,
+                    orig_arc,
                     self.crop_uv,
                     self.flip_x,
                     self.flip_y,
@@ -180,6 +199,15 @@ impl CanvasItem {
                 );
                 self.derived_cache.preview_entry = Some((key, bmp.into_handle()));
             }
+        } else if self
+            .derived_cache
+            .preview_entry
+            .as_ref()
+            .map_or(false, |(k, _)| *k != key)
+        {
+            // Устаревшее трансформированное превью сбрасывается — актуальное 1024px догрузится асинхронно по бюджету VRAM
+            self.derived_cache.preview_entry = None;
+            self.preview_1024_loading = false;
         }
     }
 
@@ -268,60 +296,80 @@ impl CanvasItem {
         self.derived_cache.clear();
     }
 
-    /// Выбирает оптимальный уровень текстуры (`256px` / `1024px` / `Оригинал` либо производный трансформированный буфер).
-    pub fn select_best_handle(&self, camera_zoom: f32) -> (&Handle, bool) {
+    /// Выбирает оптимальный уровень текстуры (`256px` / `1024px` / `Оригинал` либо производный трансформированный буфер)
+    /// и подсказывает, нужно ли догрузить более чёткий уровень для этой видимой карточки.
+    pub fn select_best_handle(&self, camera_zoom: f32) -> (&Handle, Option<LodUpgradeTarget>) {
         let screen_max_side = self.size.x.max(self.size.y) * camera_zoom;
+        let orig_max = self.original_dims.0.max(self.original_dims.1);
+        let is_clipboard = matches!(self.source, MediaSource::Clipboard { .. });
 
         if self.has_nondestructive_transform() {
-            if screen_max_side <= 300.0 {
+            let key = self.transform_key();
+            if screen_max_side <= 280.0 {
                 if let Some((_, ref h)) = self.derived_cache.thumb_entry {
-                    return (h, false);
+                    return (h, None);
                 }
             }
-            if let Some((_, ref h)) = self.derived_cache.preview_entry {
-                return (h, false);
+            if let Some((k, ref h)) = self.derived_cache.preview_entry {
+                if k == key {
+                    return (h, None);
+                }
             }
+            let can_upgrade_tr = screen_max_side > 280.0
+                && orig_max > 256
+                && !self.missing_source
+                && !self.preview_1024_loading
+                && !is_clipboard;
+            let upgrade = can_upgrade_tr.then_some(LodUpgradeTarget::TransformedPreview1024);
             if let Some((_, ref h)) = self.derived_cache.thumb_entry {
-                return (h, false);
+                return (h, upgrade);
             }
+            return (&self.lod.thumb_256, upgrade);
         }
 
-        if screen_max_side <= 280.0 {
-            return (&self.lod.thumb_256, false);
+        if screen_max_side <= 270.0 {
+            return (&self.lod.thumb_256, None);
         }
 
         if screen_max_side <= 1150.0 {
-            let h = self
-                .lod
-                .preview_1024
-                .as_ref()
-                .unwrap_or(&self.lod.thumb_256);
-            return (h, false);
+            if let Some(ref prev) = self.preview_1024 {
+                return (prev, None);
+            }
+            let can_upgrade_prev = orig_max > 256
+                && !self.missing_source
+                && !self.preview_1024_loading
+                && !is_clipboard;
+            return (
+                &self.lod.thumb_256,
+                can_upgrade_prev.then_some(LodUpgradeTarget::Preview1024),
+            );
         }
 
         if let Some(ref full) = self.full_res {
-            return (full, false);
+            return (full, None);
         }
 
-        let fallback = self
-            .lod
-            .preview_1024
-            .as_ref()
-            .unwrap_or(&self.lod.thumb_256);
-        let orig_max = self.original_dims.0.max(self.original_dims.1);
-        let can_upgrade = orig_max > 1024
+        let fallback = self.preview_1024.as_ref().unwrap_or(&self.lod.thumb_256);
+        if orig_max > 1024 && !self.missing_source && !self.full_res_loading && !is_clipboard {
+            return (fallback, Some(LodUpgradeTarget::FullRes));
+        }
+        if self.preview_1024.is_none()
+            && orig_max > 256
             && !self.missing_source
-            && !self.full_res_loading
-            && !matches!(self.source, MediaSource::Clipboard { .. });
+            && !self.preview_1024_loading
+            && !is_clipboard
+        {
+            return (fallback, Some(LodUpgradeTarget::Preview1024));
+        }
 
-        (fallback, can_upgrade)
+        (fallback, None)
     }
 
     /// Полная необрезанная текстура (используется для полупрозрачной подложки в интерактивном режиме `Crop`).
     pub fn uncropped_reference_handle(&self) -> &Handle {
-        self.lod
-            .preview_1024
+        self.full_res
             .as_ref()
+            .or(self.preview_1024.as_ref())
             .unwrap_or(&self.lod.thumb_256)
     }
 

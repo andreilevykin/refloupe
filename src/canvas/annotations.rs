@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use glam::Vec2;
-use iced::Color;
+use iced::{Color, Rectangle};
 
 use crate::canvas::item::{CanvasItem, CanvasItemId};
 
@@ -14,7 +14,7 @@ pub const DEFAULT_STICKY_FONT_SIZE: f32 = 16.0;
 pub const DEFAULT_TEXT_BOX_SIZE: Vec2 = Vec2::new(220.0, 44.0);
 pub const DEFAULT_TEXT_FONT_SIZE: f32 = 20.0;
 pub const MIN_ANNOTATION_FONT_SIZE: f32 = 10.0;
-pub const MAX_ANNOTATION_FONT_SIZE: f32 = 72.0;
+pub const MAX_ANNOTATION_FONT_SIZE: f32 = 480.0;
 
 /// Тип текстового объекта, вытаскиваемого зажатием ЛКМ прямо с панели инструментов на холст (как в Miro).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -231,6 +231,39 @@ impl AnnotationItem {
         Self::new_sticky_with_font(id, z_index, center, color, text, DEFAULT_STICKY_FONT_SIZE)
     }
 
+    /// Создаёт стикер читаемого экранного размера с учётом текущего зума камеры
+    /// (на отдалённом холсте `6–25%` карточка и шрифт сразу создаются достаточно крупными).
+    pub fn new_sticky_for_zoom(
+        id: AnnotationId,
+        z_index: i64,
+        center: Vec2,
+        color: AnnotationColor,
+        text: String,
+        camera_zoom: f32,
+    ) -> Self {
+        let scale = (1.0 / camera_zoom.max(0.05)).clamp(1.0, 10.0);
+        let font_size = (DEFAULT_STICKY_FONT_SIZE * scale)
+            .round()
+            .clamp(MIN_ANNOTATION_FONT_SIZE, MAX_ANNOTATION_FONT_SIZE);
+        let width = (DEFAULT_STICKY_SIZE.x * scale).round();
+        let min_height = (DEFAULT_STICKY_SIZE.y * scale).round();
+        let auto_h = compute_sticky_auto_height(&text, width, font_size, min_height);
+        let size = Vec2::new(width, auto_h);
+        Self {
+            id,
+            z_index,
+            color,
+            thickness: StrokeThickness::Medium,
+            kind: AnnotationKind::StickyNote {
+                position: center - size * 0.5,
+                size,
+                text,
+                font_size,
+                min_height,
+            },
+        }
+    }
+
     pub fn new_sticky_with_font(
         id: AnnotationId,
         z_index: i64,
@@ -259,14 +292,20 @@ impl AnnotationItem {
         }
     }
 
-    pub fn new_plain_text(
+    /// Создаёт текстовую подпись читаемого кегля с учётом текущего зума камеры.
+    pub fn new_plain_text_for_zoom(
         id: AnnotationId,
         z_index: i64,
         origin: Vec2,
         color: AnnotationColor,
         text: String,
+        camera_zoom: f32,
     ) -> Self {
-        Self::new_plain_text_with_font(id, z_index, origin, color, text, DEFAULT_TEXT_FONT_SIZE)
+        let scale = (1.0 / camera_zoom.max(0.05)).clamp(1.0, 10.0);
+        let font_size = (DEFAULT_TEXT_FONT_SIZE * scale)
+            .round()
+            .clamp(MIN_ANNOTATION_FONT_SIZE, MAX_ANNOTATION_FONT_SIZE);
+        Self::new_plain_text_with_font(id, z_index, origin, color, text, font_size)
     }
 
     pub fn new_plain_text_with_font(
@@ -527,10 +566,6 @@ impl AnnotationItem {
         }
     }
 
-    pub fn apply_resize(&mut self, new_size: Vec2) {
-        self.apply_resize_with_mode(new_size, false);
-    }
-
     /// Изменяет размер стикера, фигуры или масштаб шрифта подписи:
     /// - для стикера без `Shift` меняет ширину текстовой колонки и минимальную высоту с автопереносом строк;
     /// - для стикера с `Shift` пропорционально масштабирует ещё и размер шрифта;
@@ -687,18 +722,118 @@ impl AnnotationItem {
     }
 }
 
-/// Приблизительная ширина глифа в долях `em` для пропорционального шрифта `Segoe UI` (кириллица + латиница).
+/// Откалиброванная ширина глифа в долях `em` для пропорционального шрифта Windows (`Segoe UI` / кириллица + латиница).
 pub fn estimate_glyph_em(ch: char) -> f32 {
     match ch {
-        ' ' => 0.28,
-        'i' | 'l' | 'I' | 'j' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | 'і' => 0.27,
-        'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' | '-' => 0.36,
-        'm' | 'w' | 'ж' | 'ш' | 'щ' | 'ы' | 'ю' | 'ф' | '@' | '%' => 0.82,
-        'W' | 'M' | 'Ж' | 'Ш' | 'Щ' | 'Ы' | 'Ю' | 'Ф' | 'Д' => 0.94,
-        c if c.is_uppercase() => 0.68,
-        c if c.is_ascii_digit() => 0.56,
-        _ => 0.55,
+        ' ' => 0.27,
+        'i' | 'l' | 'I' | 'j' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | 'і' | 'ї' => 0.26,
+        'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | 'г' | 'з' => 0.38,
+        'ь' | 'ъ' | 'л' | 'с' | 'т' | 'ч' | 'я' | 'в' | 'к' | 'х' | 'у' | 'е' | 'а' | 'о'
+        | 'п' | 'н' | 'р' | 'и' | 'й' | 'б' | 'д' | 'э' | 'ц' => 0.52,
+        'м' | 'ж' | 'ш' | 'щ' | 'ы' | 'ю' | 'ф' | 'm' | 'w' | '@' | '%' => 0.78,
+        'W' | 'M' | 'Ж' | 'Ш' | 'Щ' | 'Ы' | 'Ю' | 'Ф' | 'Д' => 0.88,
+        c if c.is_uppercase() => 0.64,
+        c if c.is_ascii_digit() => 0.54,
+        _ => 0.53,
     }
+}
+
+/// Единые экранные и мировые метрики текста стикера, гарантирующие 100% совпадение отрисовки,
+/// переносов строк, положения каретки и попадания клика мыши на любом зуме (от 5% до 400%).
+#[derive(Debug, Clone, Copy)]
+pub struct StickyRenderMetrics {
+    pub header_h_screen: f32,
+    pub pad_x_screen: f32,
+    pub pad_y_screen: f32,
+    pub start_x_screen: f32,
+    pub start_y_screen: f32,
+    pub font_px: f32,
+    pub effective_font_world: f32,
+    pub usable_width_world: f32,
+    pub line_step_screen: f32,
+}
+
+pub fn compute_sticky_render_metrics(
+    rect: Rectangle,
+    font_size: f32,
+    camera_zoom: f32,
+) -> StickyRenderMetrics {
+    let safe_zoom = camera_zoom.max(1e-4);
+    let header_h_screen = (10.0 * safe_zoom).clamp(4.0, 16.0).min(rect.height * 0.25);
+    let pad_x_screen = (12.0 * safe_zoom)
+        .clamp(7.0, 22.0)
+        .min((rect.width * 0.16).max(5.0));
+    let pad_y_screen = (8.0 * safe_zoom)
+        .clamp(5.0, 16.0)
+        .min((rect.height * 0.16).max(4.0));
+    let font_px = (font_size * safe_zoom).clamp(6.0, 180.0);
+    let effective_font_world = font_px / safe_zoom;
+    let usable_width_world = ((rect.width - pad_x_screen * 2.0).max(20.0)) / safe_zoom;
+    let start_x_screen = rect.x + pad_x_screen;
+    let start_y_screen = rect.y + header_h_screen + pad_y_screen;
+    let line_step_screen = font_px * 1.30;
+
+    StickyRenderMetrics {
+        header_h_screen,
+        pad_x_screen,
+        pad_y_screen,
+        start_x_screen,
+        start_y_screen,
+        font_px,
+        effective_font_world,
+        usable_width_world,
+        line_step_screen,
+    }
+}
+
+/// Единые метрики отрисовки и hit-test для свободной текстовой подписи `PlainText`.
+#[derive(Debug, Clone, Copy)]
+pub struct PlainTextRenderMetrics {
+    pub start_x_screen: f32,
+    pub start_y_screen: f32,
+    pub font_px: f32,
+    pub effective_font_world: f32,
+    pub line_step_screen: f32,
+}
+
+pub fn compute_plain_text_render_metrics(
+    scr_pos: Vec2,
+    font_size: f32,
+    camera_zoom: f32,
+) -> PlainTextRenderMetrics {
+    let safe_zoom = camera_zoom.max(1e-4);
+    let font_px = (font_size * safe_zoom).clamp(6.0, 200.0);
+    let effective_font_world = font_px / safe_zoom;
+    PlainTextRenderMetrics {
+        start_x_screen: scr_pos.x + 6.0,
+        start_y_screen: scr_pos.y + 4.0,
+        font_px,
+        effective_font_world,
+        line_step_screen: font_px * 1.30,
+    }
+}
+
+/// Находит границы слова `[start, end)` в символьных индексах вокруг позиции `char_idx` (для 2× клика в редакторе).
+pub fn find_word_bounds_at(text: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = char_idx.min(chars.len().saturating_sub(1));
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let target_kind = is_word(chars[idx]);
+
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) == target_kind && chars[start - 1] != '
+' {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_word(chars[end]) == target_kind && chars[end] != '
+' {
+        end += 1;
+    }
+    (start, end)
 }
 
 pub fn estimate_str_px(s: &str, font_size: f32) -> f32 {
@@ -751,7 +886,17 @@ pub fn wrap_text_lines_with_ranges(
     box_width: Option<f32>,
     font_size: f32,
 ) -> Vec<WrappedTextLine> {
-    let Some(width) = box_width else {
+    let usable_opt = box_width.map(|w| (w - 26.0).max(48.0));
+    wrap_text_lines_with_usable_width(text, usable_opt, font_size)
+}
+
+/// Переносит текст по заданной полезной ширине текстовой колонки `usable_width_world` (в мировых единицах).
+pub fn wrap_text_lines_with_usable_width(
+    text: &str,
+    usable_width_world: Option<f32>,
+    font_size: f32,
+) -> Vec<WrappedTextLine> {
+    let Some(usable_w) = usable_width_world else {
         let mut out = Vec::new();
         let mut char_cursor = 0usize;
         for raw_line in text.split('\n') {
@@ -773,7 +918,7 @@ pub fn wrap_text_lines_with_ranges(
         return out;
     };
 
-    let usable_w = (width - 26.0).max(48.0);
+    let usable_w = usable_w.max(20.0);
     let mut out = Vec::new();
     let mut para_start_char = 0usize;
 
@@ -1021,6 +1166,14 @@ pub fn sync_attached_arrow_fallbacks(
     annotations: &mut [AnnotationItem],
     images: &[CanvasItem],
 ) {
+    // Быстрый выход без аллокаций: если на доске нет ни одной привязанной стрелки, пересчитывать нечего
+    if !annotations
+        .iter()
+        .any(|a| matches!(a.kind, AnnotationKind::SmartArrow { .. }))
+    {
+        return;
+    }
+
     let snapshot_boxes: Vec<(AnnotationId, Option<(Vec2, Vec2)>)> = annotations
         .iter()
         .map(|a| (a.id, a.intrinsic_box_aabb()))

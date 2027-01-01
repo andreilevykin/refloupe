@@ -7,12 +7,12 @@ use crate::io::converter::ConvertTargetFormat;
 use crate::io::format_file_size;
 use crate::io::metadata::{EditableMetadataFields, ImageMetadataReport};
 use crate::io::source::MediaSource;
-use crate::ui::icons::{icon_only, icon_with_text, IconTone, UiIcon};
+use crate::ui::icons::{icon_only, IconTone, UiIcon};
 use crate::ui::theme::{
     accent_badge_container, dock_button, side_drawer_container,
 };
 
-/// Универсальная сводка об активном файле (из Просмотрщика или выбранной карточки Холста).
+/// Универсальная сводка об активном файле (из Просмотра или выбранной карточки Холста).
 #[derive(Debug, Clone)]
 pub struct InspectedMediaInfo {
     pub name: String,
@@ -21,7 +21,7 @@ pub struct InspectedMediaInfo {
     pub file_size_bytes: u64,
     pub origin_label: String,
     pub full_path: String,
-    /// Сколько всего фотографий сейчас выделено на холсте (для пакетной конвертации в папку).
+    /// Сколько всего фотографий сейчас выделено на холсте (для быстрой конвертации в папку).
     pub batch_selected_photos: usize,
 }
 
@@ -53,7 +53,7 @@ impl Default for DrawerPanelState {
     }
 }
 
-/// События правой боковой шторки «Конвертация и метаданные».
+/// События боковой панели «Файл и метаданные».
 #[derive(Debug, Clone)]
 pub enum DrawerAction {
     Close,
@@ -61,7 +61,6 @@ pub enum DrawerAction {
     SetConvertQuality(u8),
     ConvertSingleCopy,
     ConvertBatchToFolder,
-    OpenBatchExportModal,
     DescriptionChanged(String),
     AuthorChanged(String),
     DateChanged(String),
@@ -76,7 +75,7 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
     map_msg: fn(DrawerAction) -> Message,
 ) -> Element<'a, Message> {
     let header = row![
-        text("Формат и метаданные")
+        text("Файл и метаданные")
             .size(15)
             .style(crate::ui::theme::primary_text),
         horizontal_space(),
@@ -93,30 +92,16 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     let Some(item) = inspected else {
-        let open_batch_btn = button(icon_with_text(
-            UiIcon::Folder,
-            "Пакетно привести фото к 1 формату в папку...",
-            14,
-            12,
-            IconTone::OnAccentWhite,
-            is_light,
-        ))
-        .width(Length::Fill)
-        .padding([8, 10])
-        .style(dock_button(true))
-        .on_press(map_msg(DrawerAction::OpenBatchExportModal));
-
         let empty = column![
             header,
-            text("Откройте фото в Просмотрщике или выделите карточку на Холсте, чтобы работать с одним файлом и его EXIF / IPTC / XMP, либо запустите пакетную выгрузку в единый формат:")
+            text("Откройте фото в Просмотре или выделите карточку на Холсте.")
                 .size(12)
                 .style(crate::ui::theme::muted_text),
-            open_batch_btn,
         ]
-        .spacing(14);
+        .spacing(12);
 
         return container(empty)
-            .width(Length::Fixed(345.0))
+            .width(Length::Fixed(332.0))
             .padding(16)
             .style(side_drawer_container)
             .into();
@@ -128,7 +113,7 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
             .padding([2, 7])
             .style(accent_badge_container),
         text(format!(
-            "{}×{} px · {}",
+            "{}x{} px · {}",
             item.dimensions.0,
             item.dimensions.1,
             format_file_size(item.file_size_bytes)
@@ -177,7 +162,7 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
     }
 
     let mut convert_section = column![
-        text("КОНВЕРТАЦИЯ ФОРМАТА").size(11).style(crate::ui::theme::muted_text),
+        text("КОНВЕРТАЦИЯ").size(11).style(crate::ui::theme::muted_text),
         fmt_row_1,
         fmt_row_2,
     ]
@@ -193,7 +178,7 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
         convert_section = convert_section.push(
             column![
                 row![
-                    text("Качество сжатия:").size(11).style(crate::ui::theme::muted_text),
+                    text("Качество:").size(11).style(crate::ui::theme::muted_text),
                     horizontal_space(),
                     text(format!("{}%", q)).size(11).style(crate::ui::theme::primary_text),
                 ],
@@ -206,10 +191,7 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
     let convert_btn_label = if panel.busy {
         "Обработка...".to_string()
     } else {
-        format!(
-            "Сохранить копию в {}...",
-            panel.target_format.label()
-        )
+        format!("Сохранить в {}...", panel.target_format.label())
     };
     let mut single_conv_btn = button(text(convert_btn_label).size(12))
         .width(Length::Fill)
@@ -222,7 +204,7 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
 
     if item.batch_selected_photos >= 2 {
         let batch_label = format!(
-            "Быстро: выделенные ({} фото) в {} в папку...",
+            "Выделенные ({}) в {} в папку...",
             item.batch_selected_photos,
             panel.target_format.label()
         );
@@ -236,31 +218,17 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
         convert_section = convert_section.push(batch_btn);
     }
 
-    let full_batch_btn = button(icon_with_text(
-        UiIcon::Folder,
-        "Пакетно все фото в 1 формат (настройки)...",
-        14,
-        12,
-        IconTone::AdaptivePrimary,
-        is_light,
-    ))
-    .width(Length::Fill)
-    .padding([6, 10])
-    .style(dock_button(false))
-    .on_press(map_msg(DrawerAction::OpenBatchExportModal));
-    convert_section = convert_section.push(full_batch_btn);
-
     // --- Секция 2: Метаданные EXIF / IPTC / XMP ---
     let tags_header_text = if panel.metadata_loading {
         "МЕТАДАННЫЕ (чтение...)".to_string()
     } else {
         format!(
-            "МЕТАДАННЫЕ (EXIF: {} · XMP: {} · IPTC: {})",
+            "EXIF {} · XMP {} · IPTC {}",
             panel.report.exif_count, panel.report.xmp_count, panel.report.iptc_count
         )
     };
 
-    let mut strip_btn = button(text("Очистить все метаданные (в новый файл)...").size(12))
+    let mut strip_btn = button(text("Очистить метаданные...").size(12))
         .width(Length::Fill)
         .padding([7, 10])
         .style(dock_button(false));
@@ -268,15 +236,12 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
         strip_btn = strip_btn.on_press(map_msg(DrawerAction::StripAllMetadataCopy));
     }
 
-    let desc_input = text_input(
-        "Описание / заметка (EXIF ImageDescription)...",
-        &panel.draft_fields.description,
-    )
-    .on_input(move |s| map_msg(DrawerAction::DescriptionChanged(s)))
-    .padding([6, 8])
-    .size(12);
+    let desc_input = text_input("Описание...", &panel.draft_fields.description)
+        .on_input(move |s| map_msg(DrawerAction::DescriptionChanged(s)))
+        .padding([6, 8])
+        .size(12);
 
-    let author_input = text_input("Автор (Artist / Creator)...", &panel.draft_fields.author)
+    let author_input = text_input("Автор...", &panel.draft_fields.author)
         .on_input(move |s| map_msg(DrawerAction::AuthorChanged(s)))
         .padding([6, 8])
         .size(12);
@@ -289,7 +254,7 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
     .padding([6, 8])
     .size(12);
 
-    let mut save_meta_btn = button(text("Сохранить копию с этими метаданными...").size(12))
+    let mut save_meta_btn = button(text("Сохранить копию с полями...").size(12))
         .width(Length::Fill)
         .padding([7, 10])
         .style(dock_button(true));
@@ -300,9 +265,6 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
     let mut meta_section = column![
         text(tags_header_text).size(11).style(crate::ui::theme::muted_text),
         strip_btn,
-        text("Редактируемые поля (без пережатия JPEG/PNG/WebP):")
-            .size(11)
-            .style(crate::ui::theme::muted_text),
         desc_input,
         author_input,
         date_input,
@@ -319,10 +281,9 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
         );
     }
 
-    // Таблица всех найденных тегов EXIF / XMP / IPTC
     if panel.report.rows.is_empty() && !panel.metadata_loading {
         meta_section = meta_section.push(
-            text("В файле нет встроенных тегов EXIF / XMP / IPTC (чистый файл).")
+            text("В файле нет встроенных тегов EXIF / XMP / IPTC.")
                 .size(11)
                 .style(crate::ui::theme::muted_text),
         );
@@ -355,7 +316,7 @@ pub fn view_side_drawer<'a, Message: Clone + 'a>(
     .height(Length::Shrink);
 
     container(column![header, scroll_body].spacing(12))
-        .width(Length::Fixed(345.0))
+        .width(Length::Fixed(332.0))
         .max_height(680.0)
         .padding(16)
         .style(side_drawer_container)

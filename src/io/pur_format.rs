@@ -15,7 +15,7 @@ use crate::canvas::item::CanvasItem;
 use crate::canvas::layout::{
     compute_drop_grid_positions, initial_canvas_display_size, DEFAULT_LAYOUT_GAP,
 };
-use crate::io::dedup::{DedupMode, DedupRegistry};
+use crate::io::dedup::{compute_blake3, compute_dct_phash, DedupFingerprint, DedupMode, DedupRegistry};
 use crate::io::formats::{
     build_lod_pyramid, decode_for_canvas_lod, decode_static_image, inspect_jpeg_stream, LodPyramid,
     RgbaBitmap,
@@ -32,11 +32,6 @@ pub struct CarvedPurBlob {
     pub ext: &'static str,
     pub byte_range: (usize, usize),
     pub data: Vec<u8>,
-}
-
-/// Читает сцену `.pur` без внешнего трекера прогресса.
-pub fn load_pur_scene_blocking(path: &Path) -> anyhow::Result<LoadedProjectScene> {
-    load_pur_scene_with_progress_blocking(path, None)
 }
 
 /// Многопоточно читает сцену `.pur` на всех ядрах CPU (`rayon`) с отчётом о прогрессе и поддержкой отмены:
@@ -67,7 +62,8 @@ pub fn load_pur_scene_with_progress_blocking(
     }
 
     let is_probable_pur2 = detect_pureref_v2_header(&raw);
-    let carved_blobs = carve_embedded_images_with_ranges(&raw);
+    let extracted = extract_pur_scene_payload(&raw, is_probable_pur2);
+    let carved_blobs = extracted.blobs;
 
     if carved_blobs.is_empty() {
         anyhow::bail!(
@@ -80,13 +76,7 @@ pub fn load_pur_scene_with_progress_blocking(
         t.set_phase(format!("Декодирование «{}»", fname), total_blobs);
     }
 
-    // Ищем матрицы координат QTransform ТОЛЬКО в метаданных вне тел JPEG/PNG (ускорение в тысячи раз!)
-    let hint_positions = if !is_probable_pur2 {
-        let excluded: Vec<(usize, usize)> = carved_blobs.iter().map(|b| b.byte_range).collect();
-        try_extract_qdatastream_positions_outside_blobs(&raw, &excluded, total_blobs)
-    } else {
-        None
-    };
+    let hint_positions = extracted.position_hints;
 
     // Параллельное декодирование всех референсов на всех ядрах CPU с аппаратным downscale для LOD
     let decoded_parallel: Vec<Option<(String, String, Vec<u8>, (u32, u32), Arc<LodPyramid>)>> =
@@ -121,16 +111,20 @@ pub fn load_pur_scene_with_progress_blocking(
     for entry in decoded_parallel.into_iter().flatten() {
         let (label, ext, img_bytes, orig_dims, lod) = entry;
         let byte_len = img_bytes.len() as u64;
-        let _ = dedup_registry.accept_raw_bytes(DedupMode::Off, &img_bytes);
-        let ref_bmp = lod.preview_bmp.as_ref().unwrap_or(&lod.thumb_bmp);
-        let _ = dedup_registry.accept_decoded_rgba(
-            DedupMode::Off,
-            &ref_bmp.rgba,
-            ref_bmp.width,
-            ref_bmp.height,
-        );
+        let exact_hash = Some(compute_blake3(&img_bytes));
+        let ref_bmp = &lod.thumb_bmp;
+        let visual_phash = if ref_bmp.width > 0 && ref_bmp.height > 0 {
+            Some(compute_dct_phash(&ref_bmp.rgba, ref_bmp.width, ref_bmp.height))
+        } else {
+            None
+        };
+        let fp = DedupFingerprint {
+            exact_hash,
+            visual_phash,
+        };
+        dedup_registry.register_fingerprint(fp);
         let src = register_embedded_asset(label, ext, img_bytes);
-        decoded_entries.push((src, orig_dims, byte_len, lod));
+        decoded_entries.push((src, orig_dims, byte_len, lod, fp));
     }
 
     if decoded_entries.is_empty() {
@@ -139,7 +133,7 @@ pub fn load_pur_scene_with_progress_blocking(
 
     let sizes: Vec<Vec2> = decoded_entries
         .iter()
-        .map(|(_, (w, h), _, _)| initial_canvas_display_size(*w, *h))
+        .map(|(_, (w, h), _, _, _)| initial_canvas_display_size(*w, *h))
         .collect();
 
     let positions = match hint_positions {
@@ -148,14 +142,14 @@ pub fn load_pur_scene_with_progress_blocking(
     };
 
     let mut items = Vec::with_capacity(decoded_entries.len());
-    for (i, (((src, orig_dims, byte_len, lod), pos), sz)) in decoded_entries
+    for (i, (((src, orig_dims, byte_len, lod, fp), pos), sz)) in decoded_entries
         .into_iter()
         .zip(positions.into_iter())
         .zip(sizes.into_iter())
         .enumerate()
     {
         let id = (i + 1) as u64;
-        items.push(CanvasItem::new(
+        let mut item = CanvasItem::new(
             id,
             src,
             pos,
@@ -164,7 +158,9 @@ pub fn load_pur_scene_with_progress_blocking(
             byte_len,
             id as i64,
             lod,
-        ));
+        );
+        item.dedup_fp = fp;
+        items.push(item);
     }
 
     let ver_note = if is_probable_pur2 {
@@ -357,14 +353,18 @@ fn load_structured_pur_v1(
 
     for (rec, orig_dims, lod) in decoded_vec.into_iter().flatten() {
         let img_len = rec.img_bytes.len() as u64;
-        let _ = dedup_registry.accept_raw_bytes(DedupMode::Off, &rec.img_bytes);
-        let ref_bmp = lod.preview_bmp.as_ref().unwrap_or(&lod.thumb_bmp);
-        let _ = dedup_registry.accept_decoded_rgba(
-            DedupMode::Off,
-            &ref_bmp.rgba,
-            ref_bmp.width,
-            ref_bmp.height,
-        );
+        let exact_hash = Some(compute_blake3(&rec.img_bytes));
+        let ref_bmp = &lod.thumb_bmp;
+        let visual_phash = if ref_bmp.width > 0 && ref_bmp.height > 0 {
+            Some(compute_dct_phash(&ref_bmp.rgba, ref_bmp.width, ref_bmp.height))
+        } else {
+            None
+        };
+        let fp = DedupFingerprint {
+            exact_hash,
+            visual_phash,
+        };
+        dedup_registry.register_fingerprint(fp);
         let src = register_embedded_asset(rec.label, "png".to_string(), rec.img_bytes);
         let mut item = CanvasItem::new(
             rec.id,
@@ -381,6 +381,7 @@ fn load_structured_pur_v1(
         item.flip_x = rec.flip_x;
         item.flip_y = rec.flip_y;
         item.crop_uv = rec.crop_uv;
+        item.dedup_fp = fp;
         item.refresh_transform_cache(false);
         items.push(item);
     }
@@ -433,6 +434,17 @@ fn encode_item_as_png_bytes(item: &CanvasItem) -> anyhow::Result<Vec<u8>> {
 // Бинарный сканер встроенных оригиналов из файлов PureRef 1.x и PureRef 2.x
 // ---------------------------------------------------------------------------
 
+/// Максимальный размер одного распакованного сжатого блока `.pur` (защита от zip-бомб, но достаточно для 1000+ фото).
+const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 768 * 1024 * 1024;
+/// Суммарный потолок распаковки по всем сжатым блокам одного `.pur`-файла (2 ГБ).
+const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Результат разбора контейнера PureRef: чистые встроенные оригиналы и (если найдены) мировые координаты `QTransform`.
+struct PurExtractionResult {
+    blobs: Vec<CarvedPurBlob>,
+    position_hints: Option<Vec<Vec2>>,
+}
+
 fn detect_pureref_v2_header(raw: &[u8]) -> bool {
     if raw.len() >= 16 {
         let head = &raw[..16.min(raw.len())];
@@ -458,76 +470,377 @@ pub fn carve_embedded_images_from_pur(raw: &[u8]) -> Vec<(&'static str, Vec<u8>)
         .collect()
 }
 
-/// Извлекает встроенные оригиналы с их байтовыми диапазонами как из прямого потока `.pur`,
-/// так и из сжатых `qCompress`/`zlib` и `zstd`-блоков внутри PureRef 1.x и 2.x.
+/// Извлекает встроенные оригиналы с их байтовыми диапазонами как из сжатых `zstd`/`zlib` (`qCompress`) блоков
+/// PureRef 1.x / 2.x, так и из несжатых участков, отсекая мелкий заголовочный коллаж-превью и не сканируя
+/// сырые stored-блоки внутри сжатых потоков (что ранее ломало крупные JPEG в полосы и серые квадраты).
 pub fn carve_embedded_images_with_ranges(raw: &[u8]) -> Vec<CarvedPurBlob> {
-    let mut found = Vec::new();
-    scan_buffer_for_images(raw, &mut found, true);
+    let is_pur2 = detect_pureref_v2_header(raw);
+    extract_pur_scene_payload(raw, is_pur2).blobs
+}
 
-    // Если в верхнем потоке нашлась максимум 1 превью-иконка заголовка (характерно для сжатых сцен PureRef 2.x),
-    // проверяем сжатые блоки `zlib` (`0x78 0x01/0x5E/0x9C/0xDA`) и `zstd` (`0x28 0xB5 0x2F 0xFD`).
-    if found.len() <= 1 {
-        let mut compressed_carved = Vec::new();
-        let mut i = 0usize;
-        let mut tried_blocks = 0usize;
+fn extract_pur_scene_payload(raw: &[u8], is_probable_pur2: bool) -> PurExtractionResult {
+    let mut compressed_blobs: Vec<CarvedPurBlob> = Vec::new();
+    let mut compressed_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut compressed_pos_hints: Option<Vec<Vec2>> = None;
+    let mut total_decompressed_budget = 0usize;
 
-        while i + 16 < raw.len() && tried_blocks < 512 {
-            // 1. Zstd frame (`28 B5 2F FD`)
-            if raw[i..i + 4] == [0x28, 0xB5, 0x2F, 0xFD] {
-                tried_blocks += 1;
-                let mut dec = Vec::new();
-                if let Ok(mut zdec) = zstd::stream::read::Decoder::new(&raw[i..]) {
-                    if zdec
-                        .by_ref()
-                        .take(128 * 1024 * 1024)
-                        .read_to_end(&mut dec)
-                        .is_ok()
-                        && dec.len() >= 64
-                    {
-                        let before = compressed_carved.len();
-                        scan_buffer_for_images(&dec, &mut compressed_carved, false);
-                        if compressed_carved.len() > before {
-                            i += 64;
-                            continue;
+    // Фаза 1: ВСЕГДА сначала распаковываем сжатые потоки `zstd` и `zlib`/`qCompress`!
+    // В `zlib` несжимаемые JPEG > 64 КБ разбиваются на stored-блоки со служебным заголовком `00 FF FF 00 00`
+    // каждые 65535 байт. Прямой скан сырого файла проскакивал через `FF FF 00` как через byte-stuffing JPEG,
+    // выдавая битые кадры с цветными полосами и серыми полями — распаковка до скана полностью решает проблему.
+    let mut i = 0usize;
+    while i + 16 <= raw.len() && total_decompressed_budget < MAX_TOTAL_DECOMPRESSED_BYTES {
+        // 1. Zstd frame (`28 B5 2F FD`) с точным измерением длины фрейма по RFC 8878
+        if raw[i..i + 4] == [0x28, 0xB5, 0x2F, 0xFD] {
+            if let Some(frame_len) = measure_zstd_frame(&raw[i..]) {
+                let remaining_cap = MAX_TOTAL_DECOMPRESSED_BYTES
+                    .saturating_sub(total_decompressed_budget)
+                    .min(MAX_DECOMPRESSED_BLOCK_BYTES);
+                if let Some(dec) = decode_zstd_exact_frame(&raw[i..i + frame_len], remaining_cap) {
+                    total_decompressed_budget = total_decompressed_budget.saturating_add(dec.len());
+                    if dec.len() >= 64 {
+                        let mut local_blobs = Vec::new();
+                        scan_buffer_for_images(&dec, &mut local_blobs, true);
+                        if !local_blobs.is_empty() {
+                            if !is_probable_pur2
+                                && compressed_pos_hints.is_none()
+                                && local_blobs.len() >= 2
+                            {
+                                let excl: Vec<(usize, usize)> =
+                                    local_blobs.iter().map(|b| b.byte_range).collect();
+                                compressed_pos_hints = try_extract_qdatastream_positions_outside_blobs(
+                                    &dec,
+                                    &excl,
+                                    local_blobs.len(),
+                                );
+                            }
+                            for mut b in local_blobs {
+                                b.byte_range = (0, 0);
+                                compressed_blobs.push(b);
+                            }
+                            compressed_ranges.push((i, i + frame_len));
                         }
                     }
+                    i += frame_len;
+                    continue;
                 }
             }
+        }
 
-            // 2. Qt qCompress / zlib stream (`78 01 / 5E / 9C / DA`)
-            if raw[i] == 0x78 && matches!(raw[i + 1], 0x01 | 0x5E | 0x9C | 0xDA) {
-                tried_blocks += 1;
-                let mut decoder = ZlibDecoder::new(&raw[i..]);
-                let mut decompressed = Vec::new();
-                if decoder
-                    .by_ref()
-                    .take(128 * 1024 * 1024)
-                    .read_to_end(&mut decompressed)
-                    .is_ok()
-                    && decompressed.len() >= 64
-                {
-                    let before = compressed_carved.len();
-                    scan_buffer_for_images(&decompressed, &mut compressed_carved, false);
-                    if compressed_carved.len() > before {
-                        i += 64;
+        // 2. Qt `qCompress` / `zlib` stream (`78 01 / 5E / 9C / DA`), исключая IDAT внутри несжатых PNG
+        if raw[i] == 0x78
+            && matches!(raw[i + 1], 0x01 | 0x5E | 0x9C | 0xDA)
+            && !(i >= 4 && &raw[i - 4..i] == b"IDAT")
+        {
+            let remaining_cap = MAX_TOTAL_DECOMPRESSED_BYTES
+                .saturating_sub(total_decompressed_budget)
+                .min(MAX_DECOMPRESSED_BLOCK_BYTES);
+            if let Some((dec, consumed)) = decode_zlib_stream_bounded(&raw[i..], remaining_cap) {
+                if dec.len() >= 64 {
+                    let mut local_blobs = Vec::new();
+                    scan_buffer_for_images(&dec, &mut local_blobs, true);
+                    if !local_blobs.is_empty() {
+                        total_decompressed_budget =
+                            total_decompressed_budget.saturating_add(dec.len());
+                        if !is_probable_pur2
+                            && compressed_pos_hints.is_none()
+                            && local_blobs.len() >= 2
+                        {
+                            let excl: Vec<(usize, usize)> =
+                                local_blobs.iter().map(|b| b.byte_range).collect();
+                            compressed_pos_hints = try_extract_qdatastream_positions_outside_blobs(
+                                &dec,
+                                &excl,
+                                local_blobs.len(),
+                            );
+                        }
+                        for mut b in local_blobs {
+                            b.byte_range = (0, 0);
+                            compressed_blobs.push(b);
+                        }
+                        let end_pos = (i + consumed).min(raw.len());
+                        compressed_ranges.push((i, end_pos));
+                        i = end_pos.max(i + 2);
                         continue;
                     }
                 }
+                // Если это был валидный сжатый блок метаданных (>= 64 байт сжатых данных без картинок), перепрыгиваем его
+                if consumed >= 64 {
+                    i = (i + consumed).min(raw.len());
+                    continue;
+                }
             }
-            i += 1;
         }
 
-        if compressed_carved.len() > found.len() {
-            found = compressed_carved;
+        i += 1;
+    }
+
+    // Фаза 2: Сканируем только несжатые промежутки `raw` за пределами уже распакованных контейнеров
+    let raw_gaps = invert_ranges(raw.len(), &compressed_ranges);
+    let mut raw_blobs: Vec<CarvedPurBlob> = Vec::new();
+    for (g_start, g_end) in raw_gaps {
+        if g_end.saturating_sub(g_start) < 32 {
+            continue;
+        }
+        let mut gap_blobs = Vec::new();
+        scan_buffer_for_images(&raw[g_start..g_end], &mut gap_blobs, true);
+        for mut b in gap_blobs {
+            b.byte_range = (g_start + b.byte_range.0, g_start + b.byte_range.1);
+            raw_blobs.push(b);
         }
     }
 
-    found
+    // Фаза 3: Отсекаем мелкую заголовочную иконку-коллаж PureRef, если есть настоящие кадры сцены
+    if !compressed_blobs.is_empty() {
+        let first_comp_start = compressed_ranges
+            .first()
+            .map(|(s, _)| *s)
+            .unwrap_or(usize::MAX);
+        let header_blobs_count = raw_blobs
+            .iter()
+            .filter(|b| b.byte_range.0 < first_comp_start)
+            .count();
+
+        let filtered_raw: Vec<CarvedPurBlob> = raw_blobs
+            .into_iter()
+            .filter(|b| {
+                // Если перед первым сжатым блоком лежит 1–2 картинки в заголовке — это превью-коллаж для Проводника
+                !(header_blobs_count <= 2 && b.byte_range.0 < first_comp_start)
+            })
+            .collect();
+
+        if filtered_raw.is_empty() {
+            let hints = compressed_pos_hints.filter(|h| h.len() == compressed_blobs.len());
+            return PurExtractionResult {
+                blobs: compressed_blobs,
+                position_hints: hints,
+            };
+        }
+
+        let mut combined = filtered_raw;
+        combined.extend(compressed_blobs);
+        return PurExtractionResult {
+            blobs: combined,
+            position_hints: None,
+        };
+    }
+
+    // Несжатый `.pur`: если в заголовке PureRef 2.x (< 4 КБ от начала) лежит мелкий коллаж-превью (< 64 КБ),
+    // а далее идут полноценные кадры — отбрасываем заголовочную миниатюру
+    if is_probable_pur2
+        && raw_blobs.len() >= 2
+        && raw_blobs[0].byte_range.0 < 4096
+        && raw_blobs[0].data.len() < 64 * 1024
+    {
+        raw_blobs.remove(0);
+    }
+
+    let position_hints = if !is_probable_pur2 && !raw_blobs.is_empty() {
+        let excluded: Vec<(usize, usize)> = raw_blobs.iter().map(|b| b.byte_range).collect();
+        try_extract_qdatastream_positions_outside_blobs(raw, &excluded, raw_blobs.len())
+    } else {
+        None
+    };
+
+    PurExtractionResult {
+        blobs: raw_blobs,
+        position_hints,
+    }
 }
 
-fn try_prefixed_length_candidates(buf: &[u8], pos: usize) -> [Option<usize>; 2] {
+/// Строит дополняющие промежутки в `[0, total_len)` вне списка отсортированных интервалов `excluded`.
+fn invert_ranges(total_len: usize, excluded: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut gaps = Vec::with_capacity(excluded.len() + 1);
+    let mut cursor = 0usize;
+    for &(start, end) in excluded {
+        let s = start.min(total_len);
+        let e = end.min(total_len);
+        if s > cursor {
+            gaps.push((cursor, s));
+        }
+        if e > cursor {
+            cursor = e;
+        }
+    }
+    if cursor < total_len {
+        gaps.push((cursor, total_len));
+    }
+    gaps
+}
+
+/// Точно измеряет длину одного Zstandard-фрейма по спецификации RFC 8878 (заголовок + блоки + checksum),
+/// чтобы передавать в `zstd::Decoder` чистый срез без хвостовых метаданных и мгновенно отсекать ложные совпадения.
+fn measure_zstd_frame(slice: &[u8]) -> Option<usize> {
+    if slice.len() < 9 || slice[0..4] != [0x28, 0xB5, 0x2F, 0xFD] {
+        return None;
+    }
+
+    let fhd = slice[4];
+    // Бит 3 (Reserved) по RFC 8878 обязан быть 0
+    if (fhd & 0x08) != 0 {
+        return None;
+    }
+
+    let fcs_flag = (fhd >> 6) & 0x03;
+    let single_segment = ((fhd >> 5) & 0x01) != 0;
+    let content_checksum = ((fhd >> 2) & 0x01) != 0;
+    let dict_id_flag = (fhd & 0x03) as usize;
+
+    let mut p = 5usize;
+    if !single_segment {
+        p = p.checked_add(1)?;
+    }
+
+    let dict_id_size = match dict_id_flag {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        _ => return None,
+    };
+    p = p.checked_add(dict_id_size)?;
+
+    let fcs_size = if single_segment {
+        match fcs_flag {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => return None,
+        }
+    } else {
+        match fcs_flag {
+            0 => 0,
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            _ => return None,
+        }
+    };
+    p = p.checked_add(fcs_size)?;
+
+    if p >= slice.len() {
+        return None;
+    }
+
+    let mut block_count = 0usize;
+    loop {
+        if p + 3 > slice.len() || block_count > 65_536 {
+            return None;
+        }
+        block_count += 1;
+        let hdr = (slice[p] as u32) | ((slice[p + 1] as u32) << 8) | ((slice[p + 2] as u32) << 16);
+        p += 3;
+
+        let last_block = (hdr & 1) != 0;
+        let block_type = (hdr >> 1) & 0x03;
+        let block_size = (hdr >> 3) as usize;
+
+        if block_size > 128 * 1024 {
+            return None;
+        }
+
+        let payload_len = match block_type {
+            0 => block_size, // Raw_Block
+            1 => 1,          // RLE_Block
+            2 => block_size, // Compressed_Block
+            _ => return None, // Reserved
+        };
+
+        p = p.checked_add(payload_len)?;
+        if p > slice.len() {
+            return None;
+        }
+
+        if last_block {
+            break;
+        }
+    }
+
+    if content_checksum {
+        p = p.checked_add(4)?;
+        if p > slice.len() {
+            return None;
+        }
+    }
+
+    Some(p)
+}
+
+fn decode_zstd_exact_frame(frame_slice: &[u8], max_out: usize) -> Option<Vec<u8>> {
+    if max_out < 64 {
+        return None;
+    }
+    let mut zdec = zstd::stream::read::Decoder::new(frame_slice).ok()?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+
+    loop {
+        match zdec.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let allow = max_out.saturating_sub(out.len());
+                if allow == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n.min(allow)]);
+                if out.len() >= max_out {
+                    break;
+                }
+            }
+            Err(_) => {
+                // Если поток успел выдать валидные данные до хвостового сбоя — сохраняем их
+                if out.len() >= 64 {
+                    break;
+                }
+                return None;
+            }
+        }
+    }
+
+    if out.len() >= 64 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn decode_zlib_stream_bounded(slice: &[u8], max_out: usize) -> Option<(Vec<u8>, usize)> {
+    if max_out < 64 {
+        return None;
+    }
+    let mut decoder = ZlibDecoder::new(slice);
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+
+    loop {
+        match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let allow = max_out.saturating_sub(out.len());
+                if allow == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n.min(allow)]);
+                if out.len() >= max_out {
+                    break;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let consumed = decoder.total_in() as usize;
+    if consumed >= 8 && out.len() >= 64 {
+        Some((out, consumed))
+    } else {
+        None
+    }
+}
+
+fn try_prefixed_length_candidates(buf: &[u8], pos: usize) -> [Option<usize>; 3] {
     if pos < 4 {
-        return [None, None];
+        return [None, None, None];
     }
     let p4 = [buf[pos - 4], buf[pos - 3], buf[pos - 2], buf[pos - 1]];
     let be = u32::from_be_bytes(p4) as usize;
@@ -539,7 +852,14 @@ fn try_prefixed_length_candidates(buf: &[u8], pos: usize) -> [Option<usize>; 2] 
             None
         }
     };
-    [valid(be), if le != be { valid(le) } else { None }]
+    let u64_le = if pos >= 8 && p4 == [0, 0, 0, 0] {
+        let low = u32::from_le_bytes([buf[pos - 8], buf[pos - 7], buf[pos - 6], buf[pos - 5]])
+            as usize;
+        valid(low)
+    } else {
+        None
+    };
+    [valid(be), if le != be { valid(le) } else { None }, u64_le]
 }
 
 fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer_ranges: bool) {
@@ -553,8 +873,10 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
             let mut png_len = None;
             for cand in try_prefixed_length_candidates(buf, pos).into_iter().flatten() {
                 if cand >= 33 && &buf[pos + cand - 8..pos + cand] == PNG_IEND_TAIL {
-                    png_len = Some(cand);
-                    break;
+                    if png_ihdr_has_valid_size(&buf[pos..pos + cand]) {
+                        png_len = Some(cand);
+                        break;
+                    }
                 }
             }
             if png_len.is_none() {
@@ -601,7 +923,7 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
             }
         }
 
-        // 3. GIF (`GIF87a` / `GIF89a` с префиксом длины QByteArray / чанка)
+        // 3. GIF (`GIF87a` / `GIF89a` — по префиксу длины или структурному разбору блоков до `0x3B`)
         if pos + 32 <= buf.len()
             && (&buf[pos..pos + 6] == b"GIF89a" || &buf[pos..pos + 6] == b"GIF87a")
         {
@@ -611,6 +933,9 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
                     gif_len = Some(cand);
                     break;
                 }
+            }
+            if gif_len.is_none() {
+                gif_len = measure_gif_stream(&buf[pos..]);
             }
             if let Some(end_pos) = gif_len {
                 let range = if record_outer_ranges {
@@ -636,8 +961,7 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
             && (0xC0..=0xFE).contains(&buf[pos + 3])
             && !(0xD0..=0xD9).contains(&buf[pos + 3])
         {
-            // (а) Мгновенная O(1) проверка 4-байтового префикса длины QByteArray (BE в PureRef 1.x) / чанка (LE в 2.x):
-            // исключает любую раннюю обрезку на встроенных EXIF/MPF-превью и не тратит время на побайтовый скан!
+            // (а) Мгновенная O(1) проверка префикса длины QByteArray / чанка (u32 BE / u32 LE / u64 LE)
             let mut fast_prefixed_end: Option<(usize, usize)> = None;
             for cand in try_prefixed_length_candidates(buf, pos).into_iter().flatten() {
                 let tail_from = (pos + cand).saturating_sub(16).max(pos + 4);
@@ -646,7 +970,7 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
                 {
                     let exact_len = (tail_from - pos) + rel_eoi + 2;
                     if let Some(info) = inspect_jpeg_stream(&buf[pos..pos + exact_len]) {
-                        if info.width >= 8 && info.height >= 8 && info.has_eoi {
+                        if info.width >= 8 && info.height >= 8 && info.has_sos && info.has_eoi {
                             fast_prefixed_end = Some((exact_len, cand));
                             break;
                         }
@@ -672,7 +996,7 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
             // (б) Структурный разбор сегментов и прогрессивных сканов JPEG
             if let Some(end_pos) = measure_jpeg_stream(&buf[pos..]) {
                 if let Some(info) = inspect_jpeg_stream(&buf[pos..pos + end_pos]) {
-                    if info.width >= 8 && info.height >= 8 && info.has_eoi {
+                    if info.width >= 8 && info.height >= 8 && info.has_sos && info.has_eoi {
                         let range = if record_outer_ranges {
                             (pos, pos + end_pos)
                         } else {
@@ -714,7 +1038,19 @@ fn scan_buffer_for_images(buf: &[u8], out: &mut Vec<CarvedPurBlob>, record_outer
     }
 }
 
+fn png_ihdr_has_valid_size(slice: &[u8]) -> bool {
+    if slice.len() < 24 || &slice[12..16] != b"IHDR" {
+        return false;
+    }
+    let w = u32::from_be_bytes([slice[16], slice[17], slice[18], slice[19]]);
+    let h = u32::from_be_bytes([slice[20], slice[21], slice[22], slice[23]]);
+    (8..=65_535).contains(&w) && (8..=65_535).contains(&h)
+}
+
 fn measure_png_stream(slice: &[u8]) -> Option<usize> {
+    if !png_ihdr_has_valid_size(slice) {
+        return None;
+    }
     let mut p = 8usize;
     while p + 12 <= slice.len() {
         let chunk_len =
@@ -733,6 +1069,73 @@ fn measure_png_stream(slice: &[u8]) -> Option<usize> {
         p = next;
         if ctype == b"IEND" {
             return Some(p);
+        }
+    }
+    None
+}
+
+fn measure_gif_stream(slice: &[u8]) -> Option<usize> {
+    if slice.len() < 14 {
+        return None;
+    }
+    let w = u16::from_le_bytes([slice[6], slice[7]]);
+    let h = u16::from_le_bytes([slice[8], slice[9]]);
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let packed = slice[10];
+    let mut p = 13usize;
+    if (packed & 0x80) != 0 {
+        let gct_len = 3usize * (1usize << ((packed & 0x07) + 1));
+        p = p.checked_add(gct_len)?;
+    }
+
+    let skip_sub_blocks = |buf: &[u8], pos: &mut usize| -> Option<()> {
+        loop {
+            if *pos >= buf.len() {
+                return None;
+            }
+            let sz = buf[*pos] as usize;
+            *pos += 1;
+            if sz == 0 {
+                return Some(());
+            }
+            *pos = pos.checked_add(sz)?;
+            if *pos > buf.len() {
+                return None;
+            }
+        }
+    };
+
+    while p < slice.len() {
+        match slice[p] {
+            0x3B => return Some(p + 1), // GIF Trailer
+            0x21 => {
+                // Extension introducer
+                if p + 2 >= slice.len() {
+                    return None;
+                }
+                p += 2;
+                skip_sub_blocks(slice, &mut p)?;
+            }
+            0x2C => {
+                // Image Descriptor
+                if p + 10 > slice.len() {
+                    return None;
+                }
+                let l_packed = slice[p + 9];
+                p += 10;
+                if (l_packed & 0x80) != 0 {
+                    let lct_len = 3usize * (1usize << ((l_packed & 0x07) + 1));
+                    p = p.checked_add(lct_len)?;
+                }
+                if p >= slice.len() {
+                    return None;
+                }
+                p += 1; // LZW minimum code size
+                skip_sub_blocks(slice, &mut p)?;
+            }
+            _ => return None,
         }
     }
     None
@@ -819,18 +1222,7 @@ fn try_extract_qdatastream_positions_outside_blobs(
         return None;
     }
 
-    let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(excluded_ranges.len() + 1);
-    let mut cursor = 0usize;
-    for &(start, end) in excluded_ranges {
-        if start > cursor && end > start {
-            gaps.push((cursor, start));
-            cursor = end.min(raw.len());
-        }
-    }
-    if cursor < raw.len() {
-        gaps.push((cursor, raw.len()));
-    }
-
+    let gaps = invert_ranges(raw.len(), excluded_ranges);
     let mut candidates = Vec::new();
     for (g_start, g_end) in gaps {
         if g_end.saturating_sub(g_start) < 48 {
@@ -938,7 +1330,33 @@ fn read_f32_be(buf: &[u8], pos: &mut usize) -> anyhow::Result<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
     use image::codecs::jpeg::JpegEncoder;
+    use std::io::Write;
+
+    fn make_noisy_jpeg(w: u32, h: u32, seed: u32) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        let mut state = seed.wrapping_add(0x9E37_79B9);
+        for _ in 0..(w * h * 3) {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            rgb.push((state >> 24) as u8);
+        }
+        let mut jpg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpg, 96)
+            .write_image(&rgb, w, h, ColorType::Rgb8.into())
+            .unwrap();
+        jpg
+    }
+
+    fn make_small_png(w: u32, h: u32, val: u8) -> Vec<u8> {
+        let rgba = vec![val; (w * h * 4) as usize];
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&rgba, w, h, ColorType::Rgba8.into())
+            .unwrap();
+        png
+    }
 
     #[test]
     fn test_structured_pur_export_and_reload_roundtrip() {
@@ -983,11 +1401,9 @@ mod tests {
         let mut fake_pur = b"PureRef 2.1\0\x00\x00\x01\x02scene_header".to_vec();
 
         // 1. Встроенный PNG
-        let rgba = vec![140u8; 16 * 16 * 4];
-        let mut png_a = Vec::new();
-        PngEncoder::new(&mut png_a)
-            .write_image(&rgba, 16, 16, ColorType::Rgba8.into())
-            .unwrap();
+        let png_a = make_small_png(16, 16, 140);
+        fake_pur.extend_from_slice(b"pad_offset_to_skip_header_thumb_heuristic");
+        fake_pur.resize(4200, 0);
         fake_pur.extend_from_slice(&(png_a.len() as u32).to_be_bytes());
         fake_pur.extend_from_slice(&png_a);
 
@@ -1018,11 +1434,83 @@ mod tests {
         fake_pur.extend_from_slice(&main_with_exif_thumb);
 
         let carved = carve_embedded_images_with_ranges(&fake_pur);
-        // Должно извлечься ровно 2 оригинала (PNG + полный JPEG 48x64), без дублирования встроенной миниатюры EXIF!
         assert_eq!(carved.len(), 2);
         assert_eq!(carved[0].ext, "png");
         assert_eq!(carved[1].ext, "jpg");
         let info = inspect_jpeg_stream(&carved[1].data).unwrap();
         assert_eq!((info.width, info.height), (48, 64));
+    }
+
+    #[test]
+    fn test_pur_zlib_stored_blocks_do_not_corrupt_large_jpegs_and_drop_header_collage() {
+        // Генерируем 2 несжимаемых JPEG крупнее 65535 байт, чтобы zlib вставил stored-блоки `00 FF FF 00 00`
+        let jpg1 = make_noisy_jpeg(320, 320, 11);
+        let jpg2 = make_noisy_jpeg(320, 320, 29);
+        assert!(jpg1.len() > 70_000);
+        assert!(jpg2.len() > 70_000);
+
+        let mut inner_scene = Vec::new();
+        inner_scene.extend_from_slice(b"qt_scene_v11");
+        inner_scene.extend_from_slice(&(jpg1.len() as u32).to_be_bytes());
+        inner_scene.extend_from_slice(&jpg1);
+        inner_scene.extend_from_slice(b"meta_mid");
+        inner_scene.extend_from_slice(&(jpg2.len() as u32).to_be_bytes());
+        inner_scene.extend_from_slice(&jpg2);
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&inner_scene).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        // Собираем .pur: заголовочный коллаж-превью + qCompress (u32 BE size + zlib stream)
+        let header_collage = make_small_png(32, 32, 77);
+        let mut fake_pur = vec![0x00, 0x0B, 0x00, 0x00];
+        fake_pur.extend_from_slice(&(header_collage.len() as u32).to_be_bytes());
+        fake_pur.extend_from_slice(&header_collage);
+        fake_pur.extend_from_slice(&(inner_scene.len() as u32).to_be_bytes());
+        fake_pur.extend_from_slice(&compressed);
+
+        let carved = carve_embedded_images_with_ranges(&fake_pur);
+        // Заголовочный коллаж отброшен; оба больших JPEG извлечены побайтово чисто без `00 FF FF 00 00`!
+        assert_eq!(carved.len(), 2);
+        assert_eq!(carved[0].data, jpg1);
+        assert_eq!(carved[1].data, jpg2);
+        assert!(decode_for_canvas_lod("jpg", &carved[0].data).is_ok());
+        assert!(decode_for_canvas_lod("jpg", &carved[1].data).is_ok());
+    }
+
+    #[test]
+    fn test_pur_zstd_frames_with_trailing_metadata_and_header_collage() {
+        let collage = make_small_png(24, 24, 55);
+        let img_a = make_small_png(40, 30, 120);
+        let img_b = make_noisy_jpeg(64, 48, 7);
+
+        let mut payload_1 = Vec::new();
+        payload_1.extend_from_slice(&(img_a.len() as u32).to_le_bytes());
+        payload_1.extend_from_slice(&img_a);
+        let z1 = zstd::stream::encode_all(Cursor::new(&payload_1), 3).unwrap();
+
+        let mut payload_2 = Vec::new();
+        payload_2.extend_from_slice(&(img_b.len() as u32).to_le_bytes());
+        payload_2.extend_from_slice(&img_b);
+        let z2 = zstd::stream::encode_all(Cursor::new(&payload_2), 3).unwrap();
+
+        assert_eq!(measure_zstd_frame(&z1), Some(z1.len()));
+        assert_eq!(measure_zstd_frame(&z2), Some(z2.len()));
+
+        let mut fake_pur = b"PureRef 2.0\0\0\0\0\0".to_vec();
+        fake_pur.extend_from_slice(&(collage.len() as u32).to_le_bytes());
+        fake_pur.extend_from_slice(&collage);
+        fake_pur.extend_from_slice(b"chunk_meta_before_z1");
+        fake_pur.extend_from_slice(&z1);
+        fake_pur.extend_from_slice(b"non_zstd_trailing_meta_between_frames");
+        fake_pur.extend_from_slice(&z2);
+        fake_pur.extend_from_slice(b"eof_footer_bytes_not_zstd");
+
+        let carved = carve_embedded_images_with_ranges(&fake_pur);
+        assert_eq!(carved.len(), 2);
+        assert_eq!(carved[0].ext, "png");
+        assert_eq!(carved[0].data, img_a);
+        assert_eq!(carved[1].ext, "jpg");
+        assert_eq!(carved[1].data, img_b);
     }
 }

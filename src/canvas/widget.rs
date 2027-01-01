@@ -9,14 +9,17 @@ use iced::widget::canvas::{
     self, Canvas, Event, Frame, Geometry, LineCap, LineJoin, Path, Stroke, Text,
 };
 use iced::widget::image::FilterMethod;
+use iced::alignment::{Horizontal, Vertical};
 use iced::widget::stack;
+use iced::widget::text::Shaping;
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::canvas::annotations::{
-    estimate_str_px, find_attach_target_at, locate_caret_in_wrapped_lines,
-    lookup_attach_target_aabb, resolve_arrow_segment, wrap_text_lines_with_ranges, AnnotationColor,
-    AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool, ArrowEndpoint, AttachTarget,
-    ShapeKind, StrokeThickness, ToolbarSpawnKind, DEFAULT_STICKY_FONT_SIZE, DEFAULT_STICKY_SIZE,
+    compute_plain_text_render_metrics, compute_sticky_render_metrics, estimate_str_px,
+    find_attach_target_at, locate_caret_in_wrapped_lines, lookup_attach_target_aabb,
+    resolve_arrow_segment, wrap_text_lines_with_usable_width, AnnotationColor, AnnotationId,
+    AnnotationItem, AnnotationKind, AnnotationTool, ArrowEndpoint, AttachTarget, ShapeKind,
+    StrokeThickness, ToolbarSpawnKind, DEFAULT_STICKY_FONT_SIZE, DEFAULT_STICKY_SIZE,
     DEFAULT_TEXT_FONT_SIZE,
 };
 use crate::canvas::camera::CanvasCamera;
@@ -24,12 +27,16 @@ use crate::canvas::item::{CanvasItem, CanvasItemId};
 use crate::canvas::snap::{EqualGapIndicator, SnapGuideKind, SnapGuideLine};
 use crate::canvas::transform::{sanitize_crop_uv, snap_angle_degrees, MIN_CROP_SPAN_UV};
 use crate::canvas::ActiveTextEdit;
-use crate::io::settings::CanvasInputMode;
-use crate::ui::bottom_dock::WorkspaceMode;
 use crate::ui::theme::ACCENT_PRIMARY;
 
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(320);
 const DOUBLE_CLICK_DIST: f32 = 6.5;
+pub const RIGHT_CLICK_DRAG_THRESHOLD_PX: f32 = 5.0;
+
+/// Проверяет, превысило ли смещение курсора при зажатой ПКМ порог панорамирования (иначе это клик меню).
+pub fn is_right_drag_exceeded(start: Vec2, current: Vec2) -> bool {
+    (current - start).length_squared() >= RIGHT_CLICK_DRAG_THRESHOLD_PX * RIGHT_CLICK_DRAG_THRESHOLD_PX
+}
 const HANDLE_RADIUS_PX: f32 = 5.5;
 const ROTATION_STEM_PX: f32 = 26.0;
 const ROTATION_KNOB_RADIUS_PX: f32 = 6.5;
@@ -70,86 +77,55 @@ pub enum WheelGesture {
     Pan { delta_screen: Vec2 },
 }
 
-/// Переводит системное событие `mouse::ScrollDelta` + модификаторы в зум или двухосевое панорамирование
-/// с учётом жестов Windows Precision Touchpad (двухпальцевый свайп `X/Y` и щипок `Pinch = Ctrl + Wheel`).
-pub fn classify_wheel_gesture(
-    delta: mouse::ScrollDelta,
-    modifiers: Modifiers,
-    mode: CanvasInputMode,
-) -> WheelGesture {
-    if modifiers.control() {
-        let steps = match delta {
-            mouse::ScrollDelta::Lines { x, y } => {
-                if y.abs() >= x.abs() {
-                    y
-                } else {
-                    x
-                }
-            }
-            mouse::ScrollDelta::Pixels { x, y } => {
-                let dom = if y.abs() >= x.abs() { y } else { x };
-                dom / 42.0
-            }
-        };
-        return if steps.abs() < 1e-4 {
-            WheelGesture::Ignore
-        } else {
-            WheelGesture::Zoom { steps }
-        };
-    }
+const TOUCHPAD_MOMENTUM_WINDOW: Duration = Duration::from_millis(280);
+const TOUCHPAD_LINE_TO_PX: f32 = 48.0;
 
-    match mode {
-        CanvasInputMode::TouchpadFigJam => {
-            let (mut dx, mut dy) = match delta {
-                mouse::ScrollDelta::Pixels { x, y } => (x, y),
-                mouse::ScrollDelta::Lines { x, y } => (x * 54.0, y * 54.0),
+/// Автоматический детектор жестов Windows Precision Touchpad и колеса мыши (без ручного переключателя):
+/// - `Ctrl + Wheel` / щипок (Pinch) -> плавный зум в курсор;
+/// - `ScrollDelta::Pixels` -> двухосевое панорамирование;
+/// - `ScrollDelta::Lines` с горизонтальной составляющей (`x != 0`) или дробным `y` (Windows Precision Touchpad) ->
+///   двухосевое панорамирование с окном инерции `280 мс`, чтобы случайный целый шаг `y = 1.0` в середине свайпа не дёргал зум;
+/// - дискретное целое колесо мыши (`x == 0`, целый `y` вне жеста тачпада) -> плавный зум (с нормализацией 3-строчного шага Windows).
+#[derive(Debug, Default)]
+pub struct TouchpadGestureDetector {
+    last_touchpad_at: Option<Instant>,
+}
+
+impl TouchpadGestureDetector {
+    pub fn classify(
+        &mut self,
+        delta: mouse::ScrollDelta,
+        modifiers: Modifiers,
+        now: Instant,
+    ) -> WheelGesture {
+        if modifiers.control() {
+            self.last_touchpad_at = None;
+            let steps = match delta {
+                mouse::ScrollDelta::Lines { x, y } => {
+                    let dom = if y.abs() >= x.abs() { y } else { x };
+                    if dom.abs() >= 2.5 && (dom - dom.round()).abs() < 0.02 {
+                        dom / 3.0
+                    } else {
+                        dom
+                    }
+                }
+                mouse::ScrollDelta::Pixels { x, y } => {
+                    let dom = if y.abs() >= x.abs() { y } else { x };
+                    dom / 36.0
+                }
             };
-            if modifiers.shift() && dx.abs() < 1e-3 {
-                dx = dy;
-                dy = 0.0;
-            }
-            if dx.abs() < 0.05 && dy.abs() < 0.05 {
+            return if steps.abs() < 1e-4 {
                 WheelGesture::Ignore
             } else {
-                WheelGesture::Pan {
-                    delta_screen: Vec2::new(dx, dy),
+                WheelGesture::Zoom {
+                    steps: steps.clamp(-3.0, 3.0),
                 }
-            }
-        }
-
-        CanvasInputMode::MousePureRef => {
-            let (lx, ly) = match delta {
-                mouse::ScrollDelta::Lines { x, y } => (x, y),
-                mouse::ScrollDelta::Pixels { x, y } => (x / 48.0, y / 48.0),
             };
-            if modifiers.shift() {
-                let horiz = if lx.abs() > 1e-3 { lx } else { ly };
-                return if horiz.abs() < 1e-4 {
-                    WheelGesture::Ignore
-                } else {
-                    WheelGesture::Pan {
-                        delta_screen: Vec2::new(horiz * 54.0, 0.0),
-                    }
-                };
-            }
-            if modifiers.alt() {
-                return if ly.abs() < 1e-4 {
-                    WheelGesture::Ignore
-                } else {
-                    WheelGesture::Pan {
-                        delta_screen: Vec2::new(0.0, ly * 54.0),
-                    }
-                };
-            }
-            if ly.abs() < 1e-4 {
-                WheelGesture::Ignore
-            } else {
-                WheelGesture::Zoom { steps: ly }
-            }
         }
 
-        CanvasInputMode::Auto => match delta {
+        match delta {
             mouse::ScrollDelta::Pixels { mut x, mut y } => {
+                self.last_touchpad_at = Some(now);
                 if modifiers.shift() && x.abs() < 1e-3 {
                     x = y;
                     y = 0.0;
@@ -165,25 +141,65 @@ pub fn classify_wheel_gesture(
             mouse::ScrollDelta::Lines { x, y } => {
                 if modifiers.shift() {
                     let horiz = if x.abs() > 1e-3 { x } else { y };
-                    if horiz.abs() < 1e-4 {
+                    return if horiz.abs() < 1e-4 {
                         WheelGesture::Ignore
                     } else {
                         WheelGesture::Pan {
-                            delta_screen: Vec2::new(horiz * 54.0, 0.0),
+                            delta_screen: Vec2::new(horiz * TOUCHPAD_LINE_TO_PX, 0.0),
                         }
+                    };
+                }
+                if modifiers.alt() {
+                    return if y.abs() < 1e-4 {
+                        WheelGesture::Ignore
+                    } else {
+                        WheelGesture::Pan {
+                            delta_screen: Vec2::new(0.0, y * TOUCHPAD_LINE_TO_PX),
+                        }
+                    };
+                }
+
+                let has_horiz = x.abs() > 1e-4;
+                let is_fractional_y =
+                    y.abs() > 1e-4 && (y.abs() < 0.98 || (y - y.round()).abs() >= 0.02);
+                let in_momentum = self
+                    .last_touchpad_at
+                    .map_or(false, |t| now.saturating_duration_since(t) <= TOUCHPAD_MOMENTUM_WINDOW);
+
+                if has_horiz || is_fractional_y || in_momentum {
+                    if x.abs() < 1e-4 && y.abs() < 1e-4 {
+                        return WheelGesture::Ignore;
                     }
-                } else if x.abs() > 1e-3 && y.abs() < 1e-3 {
-                    WheelGesture::Pan {
-                        delta_screen: Vec2::new(x * 54.0, 0.0),
-                    }
-                } else if y.abs() < 1e-4 {
+                    self.last_touchpad_at = Some(now);
+                    return WheelGesture::Pan {
+                        delta_screen: Vec2::new(x * TOUCHPAD_LINE_TO_PX, y * TOUCHPAD_LINE_TO_PX),
+                    };
+                }
+
+                if y.abs() < 1e-4 {
                     WheelGesture::Ignore
                 } else {
-                    WheelGesture::Zoom { steps: y }
+                    let norm_steps = if y.abs() >= 2.5 && (y - y.round()).abs() < 0.02 {
+                        y / 3.0
+                    } else {
+                        y
+                    };
+                    WheelGesture::Zoom {
+                        steps: norm_steps.clamp(-3.0, 3.0),
+                    }
                 }
             }
-        },
+        }
     }
+}
+
+/// Удобная обёртка без истории инерции (для разовой классификации и модульных тестов).
+pub fn classify_wheel_gesture(
+    delta: mouse::ScrollDelta,
+    modifiers: Modifiers,
+) -> WheelGesture {
+    let mut detector = TouchpadGestureDetector::default();
+    detector.classify(delta, modifiers, Instant::now())
 }
 
 /// Интерактивные события бесконечного холста и слоя пометок Miro.
@@ -252,6 +268,11 @@ pub enum CanvasWidgetEvent {
     PositionInPlaceTextCaret {
         id: AnnotationId,
         world_pt: Vec2,
+        extend_selection: bool,
+    },
+    SelectInPlaceWord {
+        id: AnnotationId,
+        world_pt: Vec2,
     },
     CreateSmartArrow {
         start: ArrowEndpoint,
@@ -274,6 +295,11 @@ pub enum CanvasWidgetEvent {
     ExitCropMode,
     DoubleClickItem(CanvasItemId),
     DoubleClickEmpty,
+    RightClickContext {
+        screen_pos: Vec2,
+        world_pt: Vec2,
+        viewport_size: Vec2,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +335,11 @@ enum DragState {
     Idle,
     Panning {
         last_screen: Point,
+    },
+    RightPressOrPan {
+        start_screen: Point,
+        last_screen: Point,
+        dragged: bool,
     },
     MovingItems {
         start_screen: Vec2,
@@ -363,6 +394,9 @@ enum DragState {
     Erasing {
         last_world: Vec2,
     },
+    SelectingText {
+        ann_id: AnnotationId,
+    },
     Marquee {
         start_world: Vec2,
         current_world: Vec2,
@@ -375,6 +409,8 @@ enum DragState {
 pub struct CanvasInteractionState {
     drag: DragState,
     modifiers: Modifiers,
+    last_global_modifiers: Modifiers,
+    wheel_detector: TouchpadGestureDetector,
     last_click: Option<(Instant, Point, ClickTarget)>,
     last_reported_size: Vec2,
     toolbar_drag_origin: Option<Point>,
@@ -401,25 +437,25 @@ fn compute_rotation_knob_screen(rect: Rectangle) -> (Vec2, Vec2) {
 
 /// Нижний слой двухслойного GPU-холста: обрабатывает все события мыши/тачпада и рисует сетку + фотографии.
 pub struct InfiniteCanvasWidget<'a, Message> {
-    workspace_mode: WorkspaceMode,
+    annotations_open: bool,
     items: &'a [CanvasItem],
     selected: &'a HashSet<CanvasItemId>,
     annotations: &'a [AnnotationItem],
     selected_annotations: &'a HashSet<AnnotationId>,
     active_tool: AnnotationTool,
-    input_mode: CanvasInputMode,
     hand_pan_active: bool,
     toolbar_drag_spawn: Option<ToolbarSpawnKind>,
     editing_text: Option<&'a ActiveTextEdit>,
     camera: &'a CanvasCamera,
     active_crop_id: Option<CanvasItemId>,
+    global_modifiers: Modifiers,
     map_msg: fn(CanvasWidgetEvent) -> Message,
 }
 
 /// Верхний прозрачный для мыши аппаратный слой `HUD` (гарантированно рисуется ПОВЕРХ всех текстур `draw_image`):
 /// стикеры, текст + живая каретка ввода, стрелки, маркеры, рамка выделения, угловые точки, ручка вращения и магнитные линии.
 struct CanvasHudOverlayWidget<'a> {
-    workspace_mode: WorkspaceMode,
+    annotations_open: bool,
     items: &'a [CanvasItem],
     selected: &'a HashSet<CanvasItemId>,
     annotations: &'a [AnnotationItem],
@@ -439,7 +475,7 @@ struct CanvasHudOverlayWidget<'a> {
 impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
     #[allow(clippy::too_many_arguments)]
     pub fn view(
-        workspace_mode: WorkspaceMode,
+        annotations_open: bool,
         items: &'a [CanvasItem],
         selected: &'a HashSet<CanvasItemId>,
         annotations: &'a [AnnotationItem],
@@ -447,8 +483,7 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
         active_tool: AnnotationTool,
         active_color: AnnotationColor,
         active_thickness: StrokeThickness,
-        input_mode: CanvasInputMode,
-        hand_pan_active: bool,
+            hand_pan_active: bool,
         toolbar_drag_spawn: Option<ToolbarSpawnKind>,
         editing_text: Option<&'a ActiveTextEdit>,
         draft_preview: Option<&'a DraftCanvasPreview>,
@@ -456,28 +491,29 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
         snap_guides: &'a [SnapGuideLine],
         gap_indicators: &'a [EqualGapIndicator],
         active_crop_id: Option<CanvasItemId>,
+        global_modifiers: Modifiers,
         map_msg: fn(CanvasWidgetEvent) -> Message,
     ) -> Element<'a, Message> {
         let base_photos = Canvas::new(Self {
-            workspace_mode,
+            annotations_open,
             items,
             selected,
             annotations,
             selected_annotations,
             active_tool,
-            input_mode,
             hand_pan_active,
             toolbar_drag_spawn,
             editing_text,
             camera,
             active_crop_id,
+            global_modifiers,
             map_msg,
         })
         .width(Length::Fill)
         .height(Length::Fill);
 
         let hud_overlay = Canvas::new(CanvasHudOverlayWidget {
-            workspace_mode,
+            annotations_open,
             items,
             selected,
             annotations,
@@ -505,7 +541,7 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
     fn effective_tool(&self) -> AnnotationTool {
         if self.hand_pan_active {
             AnnotationTool::Hand
-        } else if self.workspace_mode == WorkspaceMode::Annotations {
+        } else if self.annotations_open {
             self.active_tool
         } else {
             AnnotationTool::Select
@@ -660,6 +696,11 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
         let vp_size = Vec2::new(bounds.width, bounds.height);
         let tool = self.effective_tool();
 
+        if self.global_modifiers != state.last_global_modifiers {
+            state.modifiers = self.global_modifiers;
+            state.last_global_modifiers = self.global_modifiers;
+        }
+
         if self.toolbar_drag_spawn.is_none() {
             state.toolbar_drag_origin = None;
             state.toolbar_drag_travel_px = 0.0;
@@ -670,6 +711,13 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                 state.modifiers = mods;
                 (canvas::event::Status::Ignored, None)
             }
+            Event::Keyboard(
+                keyboard::Event::KeyPressed { modifiers, .. }
+                | keyboard::Event::KeyReleased { modifiers, .. },
+            ) => {
+                state.modifiers = modifiers;
+                (canvas::event::Status::Ignored, None)
+            }
 
             Event::Mouse(mouse_event) => match mouse_event {
                 mouse::Event::WheelScrolled { delta } => {
@@ -677,7 +725,10 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                         return (canvas::event::Status::Ignored, None);
                     };
 
-                    match classify_wheel_gesture(delta, state.modifiers, self.input_mode) {
+                    match state
+                        .wheel_detector
+                        .classify(delta, state.modifiers, Instant::now())
+                    {
                         WheelGesture::Ignore => (canvas::event::Status::Ignored, None),
                         WheelGesture::Zoom { steps } => {
                             let msg = (self.map_msg)(CanvasWidgetEvent::WheelZoom {
@@ -697,9 +748,24 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                     }
                 }
 
-                mouse::Event::ButtonPressed(mouse::Button::Middle | mouse::Button::Right) => {
+                mouse::Event::ButtonPressed(mouse::Button::Middle) => {
                     if let Some(pos) = cursor.position_in(bounds) {
                         state.drag = DragState::Panning { last_screen: pos };
+                        return (
+                            canvas::event::Status::Captured,
+                            Some((self.map_msg)(CanvasWidgetEvent::SyncViewport(vp_size))),
+                        );
+                    }
+                    (canvas::event::Status::Ignored, None)
+                }
+
+                mouse::Event::ButtonPressed(mouse::Button::Right) => {
+                    if let Some(pos) = cursor.position_in(bounds) {
+                        state.drag = DragState::RightPressOrPan {
+                            start_screen: pos,
+                            last_screen: pos,
+                            dragged: false,
+                        };
                         return (
                             canvas::event::Status::Captured,
                             Some((self.map_msg)(CanvasWidgetEvent::SyncViewport(vp_size))),
@@ -871,16 +937,42 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                         return (canvas::event::Status::Captured, None);
                     }
 
-                    // 4. Если кликнули внутрь УЖЕ редактируемого стикера или текста — переставляем текстовую каретку на месте!
+                    // 4. Если кликнули внутрь УЖЕ редактируемого стикера или текста — ставим каретку и запускаем выделение диапазона мышью!
                     let hit_ann = self.hit_test_annotation(world_pt);
                     if let (Some(ed), Some(ann)) = (self.editing_text, hit_ann) {
-                        if ed.annotation_id == ann.id && !shift {
+                        if ed.annotation_id == ann.id {
+                            let now = Instant::now();
+                            let target = ClickTarget::Annotation(ann.id);
+                            if let Some((prev_time, prev_pos, prev_target)) = state.last_click.take()
+                            {
+                                let dist =
+                                    Vec2::new(pos.x - prev_pos.x, pos.y - prev_pos.y).length();
+                                if !shift
+                                    && now.saturating_duration_since(prev_time) <= DOUBLE_CLICK_GAP
+                                    && dist <= DOUBLE_CLICK_DIST
+                                    && prev_target == target
+                                {
+                                    state.drag = DragState::Idle;
+                                    return (
+                                        canvas::event::Status::Captured,
+                                        Some((self.map_msg)(
+                                            CanvasWidgetEvent::SelectInPlaceWord {
+                                                id: ann.id,
+                                                world_pt,
+                                            },
+                                        )),
+                                    );
+                                }
+                            }
+                            state.last_click = Some((now, pos, target));
+                            state.drag = DragState::SelectingText { ann_id: ann.id };
                             return (
                                 canvas::event::Status::Captured,
                                 Some((self.map_msg)(
                                     CanvasWidgetEvent::PositionInPlaceTextCaret {
                                         id: ann.id,
                                         world_pt,
+                                        extend_selection: shift,
                                     },
                                 )),
                             );
@@ -1029,6 +1121,37 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                         }
 
                         DragState::Panning { last_screen } => {
+                            let delta = Vec2::new(pos.x - last_screen.x, pos.y - last_screen.y);
+                            *last_screen = pos;
+                            if delta.length_squared() < 0.01 {
+                                return (canvas::event::Status::Captured, None);
+                            }
+                            let msg = (self.map_msg)(CanvasWidgetEvent::Pan {
+                                delta_screen: delta,
+                                viewport_size: vp_size,
+                            });
+                            (canvas::event::Status::Captured, Some(msg))
+                        }
+
+                        DragState::RightPressOrPan {
+                            start_screen,
+                            last_screen,
+                            dragged,
+                        } => {
+                            if !*dragged {
+                                let start_v = Vec2::new(start_screen.x, start_screen.y);
+                                let curr_v = Vec2::new(pos.x, pos.y);
+                                if !is_right_drag_exceeded(start_v, curr_v) {
+                                    return (canvas::event::Status::Captured, None);
+                                }
+                                *dragged = true;
+                                *last_screen = pos;
+                                let msg = (self.map_msg)(CanvasWidgetEvent::Pan {
+                                    delta_screen: curr_v - start_v,
+                                    viewport_size: vp_size,
+                                });
+                                return (canvas::event::Status::Captured, Some(msg));
+                            }
                             let delta = Vec2::new(pos.x - last_screen.x, pos.y - last_screen.y);
                             *last_screen = pos;
                             if delta.length_squared() < 0.01 {
@@ -1336,6 +1459,16 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                             )
                         }
 
+                        DragState::SelectingText { ann_id } => {
+                            let world_pt = self.camera.screen_to_world(screen_vec);
+                            let msg = (self.map_msg)(CanvasWidgetEvent::PositionInPlaceTextCaret {
+                                id: *ann_id,
+                                world_pt,
+                                extend_selection: true,
+                            });
+                            (canvas::event::Status::Captured, Some(msg))
+                        }
+
                         DragState::Marquee {
                             start_world,
                             current_world,
@@ -1395,6 +1528,32 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                     let prev_drag = std::mem::replace(&mut state.drag, DragState::Idle);
                     match prev_drag {
                         DragState::Idle => (canvas::event::Status::Ignored, None),
+                        DragState::SelectingText { .. } => {
+                            (canvas::event::Status::Captured, None)
+                        }
+
+                        DragState::RightPressOrPan {
+                            start_screen,
+                            dragged,
+                            ..
+                        } => {
+                            if !dragged {
+                                let scr = Vec2::new(start_screen.x, start_screen.y);
+                                let world_pt = self.camera.screen_to_world(scr);
+                                return (
+                                    canvas::event::Status::Captured,
+                                    Some((self.map_msg)(CanvasWidgetEvent::RightClickContext {
+                                        screen_pos: scr,
+                                        world_pt,
+                                        viewport_size: vp_size,
+                                    })),
+                                );
+                            }
+                            (
+                                canvas::event::Status::Captured,
+                                Some((self.map_msg)(CanvasWidgetEvent::EndInteractiveDrag)),
+                            )
+                        }
 
                         DragState::Rotating {
                             item_id,
@@ -1537,7 +1696,12 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                 Some(item.id) == self.active_crop_id || item.intersects_rect(vis_min, vis_max)
             })
             .collect();
-        visible_items.sort_by_key(|item| item.z_index);
+        if visible_items.windows(2).any(|w| w[0].z_index > w[1].z_index) {
+            visible_items.sort_by_key(|item| item.z_index);
+        }
+
+        // На обзорном кадре с 250+ видимыми карточками пропускаем лишнюю тесселяцию скрытых фоновых прямоугольников
+        let draw_card_backdrops = visible_items.len() <= 250;
 
         // 3. Отрисовка ТОЛЬКО растровых текстур фотографий (весь векторный HUD вынесен во второй слой Stack поверх фото!)
         for item in &visible_items {
@@ -1562,7 +1726,11 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
             }
 
             let is_oblique_rot = (item.rotation_deg % 90.0).abs() > 0.1;
-            if !is_oblique_rot {
+            if draw_card_backdrops
+                && !is_oblique_rot
+                && screen_rect.width >= 20.0
+                && screen_rect.height >= 20.0
+            {
                 let card_bg = Path::rectangle(
                     Point::new(screen_rect.x, screen_rect.y),
                     Size::new(screen_rect.width, screen_rect.height),
@@ -1598,8 +1766,11 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
 
         match state.drag {
             DragState::Panning { .. }
+            | DragState::RightPressOrPan { dragged: true, .. }
             | DragState::MovingItems { .. }
             | DragState::Rotating { .. } => mouse::Interaction::Grabbing,
+            DragState::RightPressOrPan { dragged: false, .. } => mouse::Interaction::Idle,
+            DragState::SelectingText { .. } => mouse::Interaction::Text,
             DragState::Resizing { .. }
             | DragState::ResizingAnnotation { .. }
             | DragState::Cropping { .. } => mouse::Interaction::ResizingDiagonallyDown,
@@ -1723,12 +1894,17 @@ impl<'a, Message> canvas::Program<Message> for CanvasHudOverlayWidget<'a> {
         }
 
         // 3. Слой пометок Miro (стикеры с автовысотой, In-Place каретка ввода, стрелки, фигуры, маркер)
-        let mut visible_anns: Vec<&AnnotationItem> = self
-            .annotations
-            .iter()
-            .filter(|ann| ann.intersects_rect(vis_min, vis_max, self.items, self.annotations))
-            .collect();
-        visible_anns.sort_by_key(|ann| ann.z_index);
+        let mut visible_anns: Vec<&AnnotationItem> = if self.annotations.is_empty() {
+            Vec::new()
+        } else {
+            self.annotations
+                .iter()
+                .filter(|ann| ann.intersects_rect(vis_min, vis_max, self.items, self.annotations))
+                .collect()
+        };
+        if visible_anns.windows(2).any(|w| w[0].z_index > w[1].z_index) {
+            visible_anns.sort_by_key(|ann| ann.z_index);
+        }
 
         for ann in &visible_anns {
             let is_sel = self.selected_annotations.contains(&ann.id);
@@ -1838,7 +2014,7 @@ impl<'a, Message> canvas::Program<Message> for CanvasHudOverlayWidget<'a> {
 
         // 5. Фантом стикера или подписи под курсором при перетаскивании с панели (Miro Drag & Drop)
         let ghost_kind = self.toolbar_drag_spawn.or_else(|| {
-            if self.workspace_mode == WorkspaceMode::Annotations {
+            if self.annotations_open {
                 match self.active_tool {
                     AnnotationTool::StickyNote => Some(ToolbarSpawnKind::StickyNote),
                     AnnotationTool::PlainText => Some(ToolbarSpawnKind::PlainText),
@@ -1981,6 +2157,7 @@ fn draw_toolbar_spawn_ghost(
                 position: Point::new(tl.x + 10.0, tl.y + h * 0.42),
                 color: color.sticky_text_color(),
                 size: (font_px * 0.8).max(10.0).into(),
+                shaping: Shaping::Advanced,
                 ..Text::default()
             });
         }
@@ -1991,6 +2168,7 @@ fn draw_toolbar_spawn_ghost(
                 position: Point::new(cursor_pos.x + 6.0, cursor_pos.y - font_px * 0.5),
                 color: color.stroke_color(0.80),
                 size: font_px.into(),
+                shaping: Shaping::Advanced,
                 ..Text::default()
             });
         }
@@ -2031,54 +2209,100 @@ fn draw_annotation_item(
                 Path::rectangle(Point::new(rect.x, rect.y), Size::new(rect.width, rect.height));
             frame.fill(&card_path, ann.color.sticky_fill_color(0.97));
 
-            let header_h = (10.0 * camera.zoom).clamp(3.0, 14.0);
+            let m = compute_sticky_render_metrics(rect, *font_size, camera.zoom);
             let header_strip = Path::rectangle(
                 Point::new(rect.x, rect.y),
-                Size::new(rect.width, header_h.min(rect.height)),
+                Size::new(rect.width, m.header_h_screen.min(rect.height)),
             );
             frame.fill(&header_strip, ann.color.stroke_color(0.55));
 
-            let font_px = (*font_size * camera.zoom).clamp(7.0, 96.0);
-            if font_px >= 7.0 && rect.width >= 24.0 {
-                let pad = 12.0 * camera.zoom;
-                let line_step = font_px * 1.30;
-                let start_x = rect.x + pad;
-                let start_y = rect.y + header_h + pad * 0.55;
+            let raw_font_px = *font_size * camera.zoom;
+            let show_text = (editing.is_some() || raw_font_px >= 4.5) && rect.width >= 24.0;
+            if show_text {
+                let start_x = m.start_x_screen;
+                let start_y = m.start_y_screen;
+                let font_px = m.font_px;
+                let line_step = m.line_step_screen;
 
                 if let Some(ed) = editing {
-                    let lines = wrap_text_lines_with_ranges(text, Some(size.x), *font_size);
+                    let lines = wrap_text_lines_with_usable_width(
+                        text,
+                        Some(m.usable_width_world),
+                        m.effective_font_world,
+                    );
+                    let total_chars = text.chars().count();
+                    let sel_range = ed.selection_range(total_chars);
+
                     if text.is_empty() {
                         frame.fill_text(Text {
                             content: "Введите заметку...".to_string(),
                             position: Point::new(start_x, start_y),
                             color: Color::from_rgba(0.35, 0.36, 0.42, 0.65),
                             size: font_px.into(),
+                            horizontal_alignment: Horizontal::Left,
+                            vertical_alignment: Vertical::Top,
+                            shaping: Shaping::Advanced,
                             ..Text::default()
                         });
                     } else {
                         for (idx, line) in lines.iter().enumerate() {
                             let ly = start_y + idx as f32 * line_step;
-                            if ed.select_all && !line.text.is_empty() {
-                                let lw = estimate_str_px(&line.text, *font_size) * camera.zoom;
-                                let hi = Path::rectangle(
-                                    Point::new(start_x - 1.0, ly),
-                                    Size::new(lw + 3.0, font_px * 1.18),
-                                );
-                                frame.fill(&hi, Color::from_rgba(0.298, 0.545, 0.961, 0.32));
+                            if let Some((sel_lo, sel_hi)) = sel_range {
+                                if sel_hi > line.start_char && sel_lo <= line.end_char {
+                                    let local_lo = sel_lo
+                                        .saturating_sub(line.start_char)
+                                        .min(line.text.chars().count());
+                                    let local_hi = sel_hi
+                                        .saturating_sub(line.start_char)
+                                        .min(line.text.chars().count());
+                                    if local_hi > local_lo || (line.text.is_empty() && sel_lo <= line.start_char && sel_hi > line.start_char) {
+                                        let prefix: String = line.text.chars().take(local_lo).collect();
+                                        let selected_slice: String = line
+                                            .text
+                                            .chars()
+                                            .skip(local_lo)
+                                            .take(local_hi.saturating_sub(local_lo))
+                                            .collect();
+                                        let x0 = start_x
+                                            + estimate_str_px(&prefix, m.effective_font_world)
+                                                * camera.zoom;
+                                        let w_sel = if selected_slice.is_empty() {
+                                            (font_px * 0.35).max(5.0)
+                                        } else {
+                                            estimate_str_px(&selected_slice, m.effective_font_world)
+                                                * camera.zoom
+                                        };
+                                        let hi_rect = Path::rectangle(
+                                            Point::new(x0, ly),
+                                            Size::new(w_sel.max(4.0), font_px * 1.18),
+                                        );
+                                        frame.fill(
+                                            &hi_rect,
+                                            Color::from_rgba(0.298, 0.545, 0.961, 0.35),
+                                        );
+                                    }
+                                }
                             }
                             frame.fill_text(Text {
                                 content: line.text.clone(),
                                 position: Point::new(start_x, ly),
                                 color: ann.color.sticky_text_color(),
                                 size: font_px.into(),
+                                horizontal_alignment: Horizontal::Left,
+                                vertical_alignment: Vertical::Top,
+                                shaping: Shaping::Advanced,
                                 ..Text::default()
                             });
                         }
                     }
 
-                    let (caret_line, caret_world_x) =
-                        locate_caret_in_wrapped_lines(&lines, ed.cursor_chars, *font_size);
-                    let cx = start_x + caret_world_x * camera.zoom;
+                    let (caret_line, caret_world_x) = locate_caret_in_wrapped_lines(
+                        &lines,
+                        ed.cursor_chars,
+                        m.effective_font_world,
+                    );
+                    let cx = (start_x + caret_world_x * camera.zoom)
+                        .clamp(start_x, (rect.x + rect.width - 4.0).max(start_x));
                     let cy = start_y + caret_line as f32 * line_step;
                     let caret = Path::line(
                         Point::new(cx, cy + 1.0),
@@ -2094,13 +2318,25 @@ fn draw_annotation_item(
                     } else {
                         text.as_str()
                     };
-                    let lines = wrap_text_lines_with_ranges(display, Some(size.x), *font_size);
+                    let lines = wrap_text_lines_with_usable_width(
+                        display,
+                        Some(m.usable_width_world),
+                        m.effective_font_world,
+                    );
+                    let max_y = rect.y + rect.height - 4.0;
                     for (idx, line) in lines.into_iter().enumerate() {
+                        let ly = start_y + idx as f32 * line_step;
+                        if ly + font_px * 0.4 > max_y && idx > 0 {
+                            break;
+                        }
                         frame.fill_text(Text {
                             content: line.text,
-                            position: Point::new(start_x, start_y + idx as f32 * line_step),
+                            position: Point::new(start_x, ly),
                             color: ann.color.sticky_text_color(),
                             size: font_px.into(),
+                            horizontal_alignment: Horizontal::Left,
+                            vertical_alignment: Vertical::Top,
+                            shaping: Shaping::Advanced,
                             ..Text::default()
                         });
                     }
@@ -2126,44 +2362,90 @@ fn draw_annotation_item(
             font_size,
         } => {
             let scr_pos = camera.world_to_screen(*position);
-            let font_px = (*font_size * camera.zoom).clamp(7.0, 120.0);
-            let line_step = font_px * 1.30;
-            let start_x = scr_pos.x + 4.0;
-            let start_y = scr_pos.y + 2.0;
+            let m = compute_plain_text_render_metrics(scr_pos, *font_size, camera.zoom);
+            let font_px = m.font_px;
+            let line_step = m.line_step_screen;
+            let start_x = m.start_x_screen;
+            let start_y = m.start_y_screen;
 
             if let Some(ed) = editing {
-                let lines = wrap_text_lines_with_ranges(text, None, *font_size);
+                let lines = wrap_text_lines_with_usable_width(text, None, m.effective_font_world);
+                let total_chars = text.chars().count();
+                let sel_range = ed.selection_range(total_chars);
+
                 if text.is_empty() {
                     frame.fill_text(Text {
                         content: "Введите подпись...".to_string(),
                         position: Point::new(start_x, start_y),
                         color: Color::from_rgba(0.60, 0.63, 0.70, 0.65),
                         size: font_px.into(),
+                        horizontal_alignment: Horizontal::Left,
+                        vertical_alignment: Vertical::Top,
+                        shaping: Shaping::Advanced,
                         ..Text::default()
                     });
                 } else {
                     for (idx, line) in lines.iter().enumerate() {
                         let ly = start_y + idx as f32 * line_step;
-                        if ed.select_all && !line.text.is_empty() {
-                            let lw = estimate_str_px(&line.text, *font_size) * camera.zoom;
-                            let hi = Path::rectangle(
-                                Point::new(start_x - 1.0, ly),
-                                Size::new(lw + 3.0, font_px * 1.18),
-                            );
-                            frame.fill(&hi, Color::from_rgba(0.298, 0.545, 0.961, 0.32));
+                        if let Some((sel_lo, sel_hi)) = sel_range {
+                            if sel_hi > line.start_char && sel_lo <= line.end_char {
+                                let local_lo = sel_lo
+                                    .saturating_sub(line.start_char)
+                                    .min(line.text.chars().count());
+                                let local_hi = sel_hi
+                                    .saturating_sub(line.start_char)
+                                    .min(line.text.chars().count());
+                                if local_hi > local_lo
+                                    || (line.text.is_empty()
+                                        && sel_lo <= line.start_char
+                                        && sel_hi > line.start_char)
+                                {
+                                    let prefix: String =
+                                        line.text.chars().take(local_lo).collect();
+                                    let selected_slice: String = line
+                                        .text
+                                        .chars()
+                                        .skip(local_lo)
+                                        .take(local_hi.saturating_sub(local_lo))
+                                        .collect();
+                                    let x0 = start_x
+                                        + estimate_str_px(&prefix, m.effective_font_world)
+                                            * camera.zoom;
+                                    let w_sel = if selected_slice.is_empty() {
+                                        (font_px * 0.35).max(5.0)
+                                    } else {
+                                        estimate_str_px(&selected_slice, m.effective_font_world)
+                                            * camera.zoom
+                                    };
+                                    let hi_rect = Path::rectangle(
+                                        Point::new(x0, ly),
+                                        Size::new(w_sel.max(4.0), font_px * 1.18),
+                                    );
+                                    frame.fill(
+                                        &hi_rect,
+                                        Color::from_rgba(0.298, 0.545, 0.961, 0.35),
+                                    );
+                                }
+                            }
                         }
                         frame.fill_text(Text {
                             content: line.text.clone(),
                             position: Point::new(start_x, ly),
                             color: ann.color.stroke_color(0.98),
                             size: font_px.into(),
+                            horizontal_alignment: Horizontal::Left,
+                            vertical_alignment: Vertical::Top,
+                            shaping: Shaping::Advanced,
                             ..Text::default()
                         });
                     }
                 }
 
-                let (caret_line, caret_world_x) =
-                    locate_caret_in_wrapped_lines(&lines, ed.cursor_chars, *font_size);
+                let (caret_line, caret_world_x) = locate_caret_in_wrapped_lines(
+                    &lines,
+                    ed.cursor_chars,
+                    m.effective_font_world,
+                );
                 let cx = start_x + caret_world_x * camera.zoom;
                 let cy = start_y + caret_line as f32 * line_step;
                 let caret = Path::line(
@@ -2186,6 +2468,9 @@ fn draw_annotation_item(
                         position: Point::new(start_x, start_y + idx as f32 * line_step),
                         color: ann.color.stroke_color(0.98),
                         size: font_px.into(),
+                        horizontal_alignment: Horizontal::Left,
+                        vertical_alignment: Vertical::Top,
+                        shaping: Shaping::Advanced,
                         ..Text::default()
                     });
                 }
@@ -2620,34 +2905,68 @@ mod tests {
 
     #[test]
     fn test_touchpad_and_mouse_wheel_gesture_classification() {
+        let t0 = Instant::now();
+        let mut detector = TouchpadGestureDetector::default();
+
+        // 1. Пиксельный свайп двумя пальцами по тачпаду -> панорамирование по X/Y
         let pixel_swipe = mouse::ScrollDelta::Pixels { x: -24.0, y: 38.0 };
-        // В Авто-режиме пиксельный свайп двумя пальцами по тачпаду панорамирует по обеим осям
         assert_eq!(
-            classify_wheel_gesture(pixel_swipe, Modifiers::empty(), CanvasInputMode::Auto),
+            classify_wheel_gesture(pixel_swipe, Modifiers::empty()),
             WheelGesture::Pan {
                 delta_screen: Vec2::new(-24.0, 38.0)
             }
         );
 
-        // С зажатым Ctrl (жест щипка Pinch на Windows) — масштабирует
-        let pinch_res =
-            classify_wheel_gesture(pixel_swipe, Modifiers::CTRL, CanvasInputMode::TouchpadFigJam);
+        // 2. Windows Precision Touchpad присылает дробные Lines { x, y } -> панорамирование (а не зум!)
+        let win_tp_vertical = mouse::ScrollDelta::Lines { x: 0.0, y: 0.35 };
+        assert!(matches!(
+            detector.classify(win_tp_vertical, Modifiers::empty(), t0),
+            WheelGesture::Pan { .. }
+        ));
+
+        // 3. Случайный целый шаг y = 1.0 через 50 мс в середине инерции тачпада остаётся панорамированием
+        let mid_swipe_int = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        assert!(matches!(
+            detector.classify(
+                mid_swipe_int,
+                Modifiers::empty(),
+                t0 + Duration::from_millis(50)
+            ),
+            WheelGesture::Pan { .. }
+        ));
+
+        // 4. Диагональный свайп двумя пальцами (x != 0 и y != 0) -> панорамирование по обеим осям
+        let diag_swipe = mouse::ScrollDelta::Lines { x: 0.25, y: 1.0 };
+        assert!(matches!(
+            classify_wheel_gesture(diag_swipe, Modifiers::empty()),
+            WheelGesture::Pan { delta_screen } if delta_screen.x > 0.0 && delta_screen.y > 0.0
+        ));
+
+        // 5. С зажатым Ctrl (жест щипка Pinch на Windows) — всегда зум
+        let pinch_res = detector.classify(
+            win_tp_vertical,
+            Modifiers::CTRL,
+            t0 + Duration::from_millis(60),
+        );
         assert!(matches!(pinch_res, WheelGesture::Zoom { .. }));
 
-        // Дискретное колесо мыши в Авто-режиме — зумирует, а в режиме Тачпад FigJam — панорамирует
-        let mouse_lines = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        // 6. После паузы (> 280 мс) дискретное колесо мыши (1 или 3 строки) плавно зумирует
+        let mouse_3_lines = mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 };
         assert_eq!(
-            classify_wheel_gesture(mouse_lines, Modifiers::empty(), CanvasInputMode::Auto),
+            detector.classify(
+                mouse_3_lines,
+                Modifiers::empty(),
+                t0 + Duration::from_millis(500)
+            ),
             WheelGesture::Zoom { steps: 1.0 }
         );
+
+        // 7. Shift + колесо панорамирует по горизонтали
+        let mouse_1_line = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
         assert_eq!(
-            classify_wheel_gesture(
-                mouse_lines,
-                Modifiers::empty(),
-                CanvasInputMode::TouchpadFigJam
-            ),
+            classify_wheel_gesture(mouse_1_line, Modifiers::SHIFT),
             WheelGesture::Pan {
-                delta_screen: Vec2::new(0.0, 54.0)
+                delta_screen: Vec2::new(TOUCHPAD_LINE_TO_PX, 0.0)
             }
         );
     }
@@ -2671,5 +2990,14 @@ mod tests {
         };
         let (_a2, knob2) = compute_rotation_knob_screen(near_top_rect);
         assert!(knob2.y > near_top_rect.y + near_top_rect.height);
+    }
+
+    #[test]
+    fn test_right_click_short_vs_drag_threshold() {
+        let origin = Vec2::new(200.0, 200.0);
+        // Микродрожь руки (< 5 px) считается коротким кликом ПКМ для контекстного меню
+        assert!(!is_right_drag_exceeded(origin, Vec2::new(203.0, 202.0)));
+        // Уверенное протягивание (>= 5 px) включает панорамирование холста
+        assert!(is_right_drag_exceeded(origin, Vec2::new(206.0, 200.0)));
     }
 }

@@ -13,6 +13,7 @@ pub mod widget;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use glam::Vec2;
 use iced::alignment::{Horizontal, Vertical};
@@ -22,41 +23,88 @@ use iced::widget::{button, column, container, opaque, row, stack, text};
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::canvas::annotations::{
-    bake_orphaned_arrow_endpoints, hit_test_caret_char_index, locate_caret_in_wrapped_lines,
-    sync_attached_arrow_fallbacks, wrap_text_lines_with_ranges, AnnotationColor, AnnotationId,
-    AnnotationItem, AnnotationKind, AnnotationTool, StrokeThickness, ToolbarSpawnKind,
+    bake_orphaned_arrow_endpoints, compute_plain_text_render_metrics, compute_sticky_render_metrics,
+    find_word_bounds_at, hit_test_caret_char_index, locate_caret_in_wrapped_lines,
+    sync_attached_arrow_fallbacks, wrap_text_lines_with_usable_width, AnnotationColor,
+    AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool, StrokeThickness,
+    ToolbarSpawnKind, MAX_ANNOTATION_FONT_SIZE, MIN_ANNOTATION_FONT_SIZE,
 };
 use crate::canvas::camera::CanvasCamera;
 use crate::canvas::history::HistoryStack;
 use crate::canvas::importer::PreparedCanvasAsset;
-use crate::canvas::item::{CanvasItem, CanvasItemId};
+use crate::canvas::item::{CanvasItem, CanvasItemId, LodUpgradeTarget};
+use crate::canvas::transform::TransformCacheKey;
 use crate::canvas::layout::{
     apply_arrangement, compute_drop_grid_positions, initial_canvas_display_size, ArrangePreset,
     DEFAULT_LAYOUT_GAP,
 };
 use crate::canvas::snap::{EqualGapIndicator, MagneticSnapIndex, SnapGuideLine};
 use crate::canvas::widget::{CanvasWidgetEvent, DraftCanvasPreview, InfiniteCanvasWidget};
-use crate::io::dedup::{DedupMode, DedupRegistry};
+use crate::io::dedup::{compute_blake3, compute_dct_phash, DedupMode, DedupRegistry};
 use crate::io::project_rfb::{LoadedProjectScene, ProjectStorageMode};
-use crate::io::settings::CanvasInputMode;
 use crate::io::source::MediaSource;
 use crate::platform::hotkeys::normalize_shortcut_key;
 use crate::ui::annotation_toolbar::{tool_hint_ru, AnnotationBarAction};
-use crate::ui::bottom_dock::WorkspaceMode;
+use crate::ui::context_menu::ContextMenuTarget;
 use crate::ui::theme::{color_swatch_button, dock_button, floating_pill_container};
 
 /// Лимит одновременно удерживаемых в VRAM полноразмерных 24+ МП текстур на холсте.
 const MAX_ACTIVE_FULL_RES_TEXTURES: usize = 12;
+/// Лимит одновременно удерживаемых в VRAM средних текстур `1024 px` (только видимые карточки).
+const MAX_ACTIVE_PREVIEW_TEXTURES: usize = 96;
 
-/// Активный сеанс `In-Place` редактирования текста прямо внутри стикера или подписи на холсте.
+/// Запрос асинхронной догрузки уровня детализации текстуры для видимой карточки.
+#[derive(Debug, Clone)]
+pub struct LodUpgradeRequest {
+    pub item_id: CanvasItemId,
+    pub source: MediaSource,
+    pub target: LodUpgradeTarget,
+    pub rotation_deg: f32,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub crop_uv: [f32; 4],
+    pub transform_key: TransformCacheKey,
+}
+
+/// Активный сеанс `In-Place` редактирования текста прямо внутри стикера или подписи на холсте
+/// с полноценным диапазоном выделения (`selection_anchor .. cursor_chars`).
 #[derive(Debug, Clone)]
 pub struct ActiveTextEdit {
     pub annotation_id: AnnotationId,
     pub cursor_chars: usize,
-    pub select_all: bool,
+    pub selection_anchor: Option<usize>,
     pub snapshot_recorded: bool,
     pub initial_text: String,
     pub is_sticky: bool,
+}
+
+impl ActiveTextEdit {
+    /// Возвращает упорядоченный диапазон выделения `[lo, hi)` в символьных индексах, если он непуст.
+    pub fn selection_range(&self, max_chars: usize) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?.min(max_chars);
+        let cursor = self.cursor_chars.min(max_chars);
+        if anchor == cursor {
+            None
+        } else {
+            Some((anchor.min(cursor), anchor.max(cursor)))
+        }
+    }
+
+    pub fn set_cursor(&mut self, pos: usize, extend_selection: bool) {
+        if extend_selection {
+            let anchor = self.selection_anchor.unwrap_or(self.cursor_chars);
+            self.cursor_chars = pos;
+            self.selection_anchor = if anchor == pos { None } else { Some(anchor) };
+        } else {
+            self.cursor_chars = pos;
+            self.selection_anchor = None;
+        }
+    }
+
+    pub fn select_range(&mut self, start: usize, end: usize) {
+        self.cursor_chars = end;
+        self.selection_anchor = if start == end { None } else { Some(start) };
+    }
 }
 
 /// Полное состояние бесконечного референс-холста и слоя пометок Miro.
@@ -68,6 +116,7 @@ pub struct CanvasWorkspace {
     // Слой пометок Miro на том же холсте
     pub annotations: Vec<AnnotationItem>,
     pub selected_annotations: HashSet<AnnotationId>,
+    pub annotations_panel_open: bool,
     pub active_tool: AnnotationTool,
     pub active_color: AnnotationColor,
     pub active_thickness: StrokeThickness,
@@ -75,8 +124,7 @@ pub struct CanvasWorkspace {
     pub toolbar_drag_spawn: Option<ToolbarSpawnKind>,
     pub active_draft_preview: Option<DraftCanvasPreview>,
 
-    // Навигация тачпадом и режим «Рука» (FigJam)
-    pub input_mode: CanvasInputMode,
+    // Режим «Рука» и временное панорамирование Пробелом
     pub hand_tool_active: bool,
     pub space_pan_held: bool,
     pub space_pan_dragged: bool,
@@ -84,7 +132,7 @@ pub struct CanvasWorkspace {
     pub camera: CanvasCamera,
     pub history: HistoryStack,
     pub dedup_mode: DedupMode,
-    pub dedup_registry: DedupRegistry,
+    pub dedup_registry: Arc<DedupRegistry>,
     pub is_importing: bool,
     pub last_status: Option<String>,
     pub current_project_path: Option<PathBuf>,
@@ -92,6 +140,7 @@ pub struct CanvasWorkspace {
     pub is_dirty: bool,
     pub edit_revision: u64,
     pub saved_revision: u64,
+    pub max_preview_textures: usize,
     pub max_full_res_textures: usize,
 
     // Магнитное выравнивание и неразрушающий Crop
@@ -124,20 +173,20 @@ impl CanvasWorkspace {
             selected: HashSet::new(),
             annotations: Vec::new(),
             selected_annotations: HashSet::new(),
+            annotations_panel_open: false,
             active_tool: AnnotationTool::Select,
             active_color: AnnotationColor::Amber,
             active_thickness: StrokeThickness::Medium,
             editing_text: None,
             toolbar_drag_spawn: None,
             active_draft_preview: None,
-            input_mode: CanvasInputMode::Auto,
             hand_tool_active: false,
             space_pan_held: false,
             space_pan_dragged: false,
             camera: CanvasCamera::new(),
             history: HistoryStack::new(),
             dedup_mode: DedupMode::ExactOnly,
-            dedup_registry: DedupRegistry::new(),
+            dedup_registry: Arc::new(DedupRegistry::new()),
             is_importing: false,
             last_status: None,
             current_project_path: None,
@@ -145,6 +194,7 @@ impl CanvasWorkspace {
             is_dirty: false,
             edit_revision: 0,
             saved_revision: 0,
+            max_preview_textures: MAX_ACTIVE_PREVIEW_TEXTURES,
             max_full_res_textures: MAX_ACTIVE_FULL_RES_TEXTURES,
             magnetic_snap_enabled: true,
             active_snap_guides: Vec::new(),
@@ -208,6 +258,20 @@ impl CanvasWorkspace {
         self.set_hand_mode(!self.hand_tool_active);
     }
 
+    pub fn set_annotations_panel_open(&mut self, open: bool) {
+        self.annotations_panel_open = open;
+        if !open {
+            self.toolbar_drag_spawn = None;
+            if !self.hand_tool_active {
+                self.active_tool = AnnotationTool::Select;
+            }
+        }
+    }
+
+    pub fn toggle_annotations_panel(&mut self) {
+        self.set_annotations_panel_open(!self.annotations_panel_open);
+    }
+
     /// Загружает готовую сцену из файла `.rfb`, авточерновика `recovery.rfb` или файла `.pur`.
     pub fn apply_loaded_project(&mut self, scene: LoadedProjectScene, mark_as_dirty: bool) {
         self.commit_text_edit();
@@ -234,7 +298,7 @@ impl CanvasWorkspace {
         self.camera.offset = scene.camera_offset;
         self.camera.zoom = scene.camera_zoom;
         self.dedup_mode = scene.dedup_mode;
-        self.dedup_registry = scene.dedup_registry;
+        self.dedup_registry = Arc::new(scene.dedup_registry);
         self.magnetic_snap_enabled = scene.magnetic_snap_enabled;
         self.current_project_path = scene.project_path;
         self.project_storage_mode = scene.storage_mode;
@@ -252,6 +316,40 @@ impl CanvasWorkspace {
 
     pub fn is_editing_text(&self) -> bool {
         self.editing_text.is_some()
+    }
+
+    /// Собирает все активные идентификаторы `MediaSource::Embedded` на холсте и в стеке Undo/Redo.
+    pub fn collect_live_embedded_ids(&self, out: &mut HashSet<u64>) {
+        for item in &self.items {
+            if let Some(id) = item.source.embedded_id() {
+                out.insert(id);
+            }
+        }
+        self.history.collect_embedded_ids(out);
+    }
+
+    /// Возвращает карточки Холста в естественном порядке чтения (сверху вниз, слева направо)
+    /// для живой ленты Просмотра и слайд-шоу.
+    pub fn ordered_sources_reading_order(&self) -> Vec<(CanvasItemId, MediaSource)> {
+        let mut ordered: Vec<(f32, f32, CanvasItemId, MediaSource)> = self
+            .items
+            .iter()
+            .map(|it| (it.position.y, it.position.x, it.id, it.source.clone()))
+            .collect();
+
+        ordered.sort_by(|a, b| {
+            let row_a = (a.0 / 96.0).round() as i32;
+            let row_b = (b.0 / 96.0).round() as i32;
+            row_a
+                .cmp(&row_b)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        ordered
+            .into_iter()
+            .map(|(_, _, id, src)| (id, src))
+            .collect()
     }
 
     pub fn total_object_count(&self) -> usize {
@@ -374,26 +472,8 @@ impl CanvasWorkspace {
                 self.editing_text = None;
                 self.delete_selected();
             }
-            AnnotationBarAction::EditTextChanged(val) => {
-                let target_id = self.editing_text.as_ref().map(|ed| ed.annotation_id);
-                if let Some(ann_id) = target_id {
-                    let new_len = val.chars().count();
-                    if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
-                        ann.set_text(val);
-                    }
-                    if let Some(ref mut ed) = self.editing_text {
-                        ed.cursor_chars = new_len;
-                        ed.select_all = false;
-                    }
-                    sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
-                    self.mark_edited();
-                }
-            }
             AnnotationBarAction::CommitTextEdit => {
                 self.commit_text_edit();
-            }
-            AnnotationBarAction::CancelTextEdit => {
-                self.cancel_text_edit();
             }
         }
     }
@@ -457,7 +537,7 @@ impl CanvasWorkspace {
                 self.editing_text = Some(ActiveTextEdit {
                     annotation_id: ann_id,
                     cursor_chars: char_len,
-                    select_all: !initial_text.is_empty(),
+                    selection_anchor: if char_len > 0 { Some(0) } else { None },
                     snapshot_recorded: false,
                     initial_text,
                     is_sticky,
@@ -487,46 +567,167 @@ impl CanvasWorkspace {
         }
     }
 
-    pub fn cancel_text_edit(&mut self) {
-        if let Some(ed) = self.editing_text.take() {
-            if ed.snapshot_recorded {
-                if let Some(ann) = self
-                    .annotations
-                    .iter_mut()
-                    .find(|a| a.id == ed.annotation_id)
-                {
-                    let fallback = if ed.initial_text.trim().is_empty() {
-                        if ed.is_sticky {
-                            "Заметка".to_string()
-                        } else {
-                            "Подпись".to_string()
-                        }
-                    } else {
-                        ed.initial_text
-                    };
-                    ann.set_text(fallback);
-                }
-                sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
-            } else {
-                // Если это только что созданный пустой стикер, в который ничего не ввели — оставляем чистую подпись по умолчанию
-                if let Some(ann) = self
-                    .annotations
-                    .iter_mut()
-                    .find(|a| a.id == ed.annotation_id)
-                {
-                    if ann.editable_text().unwrap_or("").trim().is_empty() {
-                        ann.set_text(if ed.is_sticky {
-                            "Заметка".to_string()
-                        } else {
-                            "Подпись".to_string()
-                        });
-                    }
-                }
-            }
+    fn adaptive_font_step(curr_font: f32) -> f32 {
+        if curr_font >= 96.0 {
+            16.0
+        } else if curr_font >= 40.0 {
+            6.0
+        } else {
+            2.0
         }
     }
 
-    /// Прямой `In-Place` обработчик ввода с клавиатуры внутри активного стикера или текстовой подписи.
+    fn delete_selected_range(
+        chars: &mut Vec<char>,
+        cursor: &mut usize,
+        anchor: &mut Option<usize>,
+    ) -> bool {
+        if let Some(a) = *anchor {
+            let a_clamped = a.min(chars.len());
+            let c_clamped = (*cursor).min(chars.len());
+            if a_clamped != c_clamped {
+                let lo = a_clamped.min(c_clamped);
+                let hi = a_clamped.max(c_clamped);
+                chars.drain(lo..hi);
+                *cursor = lo;
+                *anchor = None;
+                return true;
+            }
+        }
+        *anchor = None;
+        false
+    }
+
+    fn move_cursor_with_shift(
+        cursor: &mut usize,
+        anchor: &mut Option<usize>,
+        new_pos: usize,
+        shift: bool,
+    ) {
+        if shift {
+            let start = anchor.unwrap_or(*cursor);
+            *cursor = new_pos;
+            *anchor = if start == new_pos { None } else { Some(start) };
+        } else {
+            *cursor = new_pos;
+            *anchor = None;
+        }
+    }
+
+    fn word_step_left(chars: &[char], from: usize) -> usize {
+        let mut p = from.min(chars.len());
+        while p > 0 && chars[p - 1].is_whitespace() {
+            p -= 1;
+        }
+        while p > 0 && !chars[p - 1].is_whitespace() {
+            p -= 1;
+        }
+        p
+    }
+
+    fn word_step_right(chars: &[char], from: usize) -> usize {
+        let mut p = from.min(chars.len());
+        while p < chars.len() && !chars[p].is_whitespace() {
+            p += 1;
+        }
+        while p < chars.len() && chars[p].is_whitespace() {
+            p += 1;
+        }
+        p
+    }
+
+    fn compute_editing_wrapped_lines(
+        &self,
+        ann: &AnnotationItem,
+    ) -> Option<(Vec<crate::canvas::annotations::WrappedTextLine>, f32)> {
+        match &ann.kind {
+            AnnotationKind::StickyNote {
+                position,
+                size,
+                text,
+                font_size,
+                ..
+            } => {
+                let rect = self.camera.world_rect_to_screen(*position, *size);
+                let m = compute_sticky_render_metrics(rect, *font_size, self.camera.zoom);
+                let lines = wrap_text_lines_with_usable_width(
+                    text,
+                    Some(m.usable_width_world),
+                    m.effective_font_world,
+                );
+                Some((lines, m.effective_font_world))
+            }
+            AnnotationKind::PlainText {
+                position,
+                text,
+                font_size,
+                ..
+            } => {
+                let scr = self.camera.world_to_screen(*position);
+                let m = compute_plain_text_render_metrics(scr, *font_size, self.camera.zoom);
+                let lines =
+                    wrap_text_lines_with_usable_width(text, None, m.effective_font_world);
+                Some((lines, m.effective_font_world))
+            }
+            _ => None,
+        }
+    }
+
+    fn hit_test_editing_char_index(&self, ann_id: AnnotationId, world_pt: Vec2) -> Option<usize> {
+        let ann = self.annotations.iter().find(|a| a.id == ann_id)?;
+        let screen_pt = self.camera.world_to_screen(world_pt);
+        let safe_zoom = self.camera.zoom.max(1e-4);
+
+        match &ann.kind {
+            AnnotationKind::StickyNote {
+                position,
+                size,
+                text,
+                font_size,
+                ..
+            } => {
+                let rect = self.camera.world_rect_to_screen(*position, *size);
+                let m = compute_sticky_render_metrics(rect, *font_size, self.camera.zoom);
+                let lines = wrap_text_lines_with_usable_width(
+                    text,
+                    Some(m.usable_width_world),
+                    m.effective_font_world,
+                );
+                let local_x_world = (screen_pt.x - m.start_x_screen) / safe_zoom;
+                let local_y_world = (screen_pt.y - m.start_y_screen) / safe_zoom;
+                Some(hit_test_caret_char_index(
+                    &lines,
+                    local_x_world,
+                    local_y_world,
+                    m.effective_font_world,
+                ))
+            }
+            AnnotationKind::PlainText {
+                position,
+                text,
+                font_size,
+                ..
+            } => {
+                let scr_pos = self.camera.world_to_screen(*position);
+                let m = compute_plain_text_render_metrics(scr_pos, *font_size, self.camera.zoom);
+                let lines =
+                    wrap_text_lines_with_usable_width(text, None, m.effective_font_world);
+                let local_x_world = (screen_pt.x - m.start_x_screen) / safe_zoom;
+                let local_y_world = (screen_pt.y - m.start_y_screen) / safe_zoom;
+                Some(hit_test_caret_char_index(
+                    &lines,
+                    local_x_world,
+                    local_y_world,
+                    m.effective_font_world,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Прямой `In-Place` обработчик ввода с клавиатуры внутри активного стикера или текстовой подписи:
+    /// поддерживает выделение диапазона (`Shift + стрелки / Home / End`), переходы и удаление по словам (`Ctrl`),
+    /// редактирование с обеих сторон от курсора (`Backspace` / `Delete`) и буфер обмена для выделенного фрагмента.
     pub fn handle_inplace_text_key(
         &mut self,
         key: &Key,
@@ -538,22 +739,11 @@ impl CanvasWorkspace {
             return false;
         };
 
-        let Some((current_str, box_width_opt, font_size)) = self
+        let Some((current_str, curr_font)) = self
             .annotations
             .iter()
             .find(|a| a.id == ed.annotation_id)
-            .and_then(|a| match &a.kind {
-                AnnotationKind::StickyNote {
-                    text,
-                    size,
-                    font_size,
-                    ..
-                } => Some((text.clone(), Some(size.x), *font_size)),
-                AnnotationKind::PlainText {
-                    text, font_size, ..
-                } => Some((text.clone(), None, *font_size)),
-                _ => None,
-            })
+            .and_then(|a| Some((a.editable_text()?.to_string(), a.font_size()?)))
         else {
             self.editing_text = None;
             return false;
@@ -561,107 +751,165 @@ impl CanvasWorkspace {
 
         let mut chars: Vec<char> = current_str.chars().collect();
         let mut cursor = ed.cursor_chars.min(chars.len());
-        let mut select_all = ed.select_all;
+        let mut anchor = ed.selection_anchor.map(|a| a.min(chars.len()));
+        if anchor == Some(cursor) {
+            anchor = None;
+        }
         let mut snapshot_recorded = ed.snapshot_recorded;
         let mut text_mutated = false;
+        let shift = modifiers.shift();
 
         if modifiers.control() {
-            if matches!(key, Key::Named(Named::Enter)) {
-                self.commit_text_edit();
-                return true;
-            }
-            if matches!(key, Key::Named(Named::Backspace)) {
-                if !chars.is_empty() {
-                    if !snapshot_recorded {
-                        self.record_history();
-                        snapshot_recorded = true;
-                    }
-                    if select_all {
-                        chars.clear();
-                        cursor = 0;
-                        select_all = false;
-                    } else {
-                        while cursor > 0 && chars[cursor - 1].is_whitespace() {
-                            chars.remove(cursor - 1);
-                            cursor -= 1;
-                        }
-                        while cursor > 0 && !chars[cursor - 1].is_whitespace() {
-                            chars.remove(cursor - 1);
-                            cursor -= 1;
-                        }
-                    }
-                    text_mutated = true;
+            match key {
+                Key::Named(Named::Enter) => {
+                    self.commit_text_edit();
+                    return true;
                 }
-            } else if let Some(cmd) = normalize_shortcut_key(key, physical) {
-                match cmd {
-                    'a' => {
-                        select_all = !chars.is_empty();
-                        cursor = chars.len();
-                    }
-                    'c' => {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            let _ = cb.set_text(current_str.clone());
+                Key::Named(Named::Backspace) => {
+                    if !chars.is_empty() {
+                        if !snapshot_recorded {
+                            self.record_history();
+                            snapshot_recorded = true;
                         }
-                    }
-                    'x' => {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            let _ = cb.set_text(current_str.clone());
+                        if !Self::delete_selected_range(&mut chars, &mut cursor, &mut anchor)
+                            && cursor > 0
+                        {
+                            let target = Self::word_step_left(&chars, cursor);
+                            chars.drain(target..cursor);
+                            cursor = target;
                         }
-                        if !chars.is_empty() {
-                            if !snapshot_recorded {
-                                self.record_history();
-                                snapshot_recorded = true;
+                        text_mutated = true;
+                    }
+                }
+                Key::Named(Named::Delete) => {
+                    if !chars.is_empty() {
+                        if !snapshot_recorded {
+                            self.record_history();
+                            snapshot_recorded = true;
+                        }
+                        if !Self::delete_selected_range(&mut chars, &mut cursor, &mut anchor)
+                            && cursor < chars.len()
+                        {
+                            let target = Self::word_step_right(&chars, cursor);
+                            chars.drain(cursor..target);
+                        }
+                        text_mutated = true;
+                    }
+                }
+                Key::Named(Named::ArrowLeft) => {
+                    let target = Self::word_step_left(&chars, cursor);
+                    Self::move_cursor_with_shift(&mut cursor, &mut anchor, target, shift);
+                }
+                Key::Named(Named::ArrowRight) => {
+                    let target = Self::word_step_right(&chars, cursor);
+                    Self::move_cursor_with_shift(&mut cursor, &mut anchor, target, shift);
+                }
+                Key::Named(Named::Home) => {
+                    Self::move_cursor_with_shift(&mut cursor, &mut anchor, 0, shift);
+                }
+                Key::Named(Named::End) => {
+                    let end_pos = chars.len();
+                    Self::move_cursor_with_shift(&mut cursor, &mut anchor, end_pos, shift);
+                }
+                _ => {
+                    if let Some(cmd) = normalize_shortcut_key(key, physical) {
+                        match cmd {
+                            'a' => {
+                                if !chars.is_empty() {
+                                    anchor = Some(0);
+                                    cursor = chars.len();
+                                }
                             }
-                            chars.clear();
-                            cursor = 0;
-                            select_all = false;
-                            text_mutated = true;
-                        }
-                    }
-                    'v' => {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            if let Ok(pasted) = cb.get_text() {
-                                let clean = pasted.replace("\r\n", "\n").replace('\r', "\n");
-                                if !clean.is_empty() {
+                            'c' => {
+                                let to_copy = if let Some(a) = anchor.filter(|&a| a != cursor) {
+                                    let lo = a.min(cursor);
+                                    let hi = a.max(cursor);
+                                    chars[lo..hi].iter().collect::<String>()
+                                } else {
+                                    current_str.clone()
+                                };
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(to_copy);
+                                }
+                            }
+                            'x' => {
+                                let has_sel = anchor.map_or(false, |a| a != cursor);
+                                let to_cut = if has_sel {
+                                    let a = anchor.unwrap();
+                                    let lo = a.min(cursor);
+                                    let hi = a.max(cursor);
+                                    chars[lo..hi].iter().collect::<String>()
+                                } else {
+                                    current_str.clone()
+                                };
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(to_cut);
+                                }
+                                if !chars.is_empty() {
                                     if !snapshot_recorded {
                                         self.record_history();
                                         snapshot_recorded = true;
                                     }
-                                    if select_all {
+                                    if !Self::delete_selected_range(
+                                        &mut chars,
+                                        &mut cursor,
+                                        &mut anchor,
+                                    ) {
                                         chars.clear();
                                         cursor = 0;
-                                        select_all = false;
-                                    }
-                                    for ch in clean.chars() {
-                                        chars.insert(cursor, ch);
-                                        cursor += 1;
                                     }
                                     text_mutated = true;
                                 }
                             }
+                            'v' => {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    if let Ok(pasted) = cb.get_text() {
+                                        let clean =
+                                            pasted.replace("\r\n", "\n").replace('\r', "\n");
+                                        if !clean.is_empty() {
+                                            if !snapshot_recorded {
+                                                self.record_history();
+                                                snapshot_recorded = true;
+                                            }
+                                            Self::delete_selected_range(
+                                                &mut chars,
+                                                &mut cursor,
+                                                &mut anchor,
+                                            );
+                                            for ch in clean.chars() {
+                                                chars.insert(cursor, ch);
+                                                cursor += 1;
+                                            }
+                                            text_mutated = true;
+                                        }
+                                    }
+                                }
+                            }
+                            '=' => {
+                                let step = Self::adaptive_font_step(curr_font);
+                                self.adjust_selected_annotations_font_size(step);
+                                return true;
+                            }
+                            '-' => {
+                                let step = Self::adaptive_font_step(curr_font);
+                                self.adjust_selected_annotations_font_size(-step);
+                                return true;
+                            }
+                            'z' => {
+                                if modifiers.shift() {
+                                    self.redo();
+                                } else {
+                                    self.undo();
+                                }
+                                return true;
+                            }
+                            'y' => {
+                                self.redo();
+                                return true;
+                            }
+                            _ => {}
                         }
                     }
-                    '=' => {
-                        self.adjust_selected_annotations_font_size(2.0);
-                        return true;
-                    }
-                    '-' => {
-                        self.adjust_selected_annotations_font_size(-2.0);
-                        return true;
-                    }
-                    'z' => {
-                        if modifiers.shift() {
-                            self.redo();
-                        } else {
-                            self.undo();
-                        }
-                        return true;
-                    }
-                    'y' => {
-                        self.redo();
-                        return true;
-                    }
-                    _ => {}
                 }
             }
 
@@ -670,14 +918,14 @@ impl CanvasWorkspace {
                     ed.annotation_id,
                     &chars,
                     cursor,
-                    select_all,
+                    anchor,
                     snapshot_recorded,
                     ed.initial_text,
                     ed.is_sticky,
                 );
             } else if let Some(ref mut active) = self.editing_text {
                 active.cursor_chars = cursor;
-                active.select_all = select_all;
+                active.selection_anchor = anchor;
                 active.snapshot_recorded = snapshot_recorded;
             }
             return true;
@@ -693,126 +941,137 @@ impl CanvasWorkspace {
                     self.record_history();
                     snapshot_recorded = true;
                 }
-                if select_all {
-                    chars.clear();
-                    cursor = 0;
-                    select_all = false;
-                }
+                Self::delete_selected_range(&mut chars, &mut cursor, &mut anchor);
                 chars.insert(cursor, '\n');
                 cursor += 1;
                 text_mutated = true;
             }
             Key::Named(Named::Backspace) => {
-                if select_all {
+                let has_sel = anchor.map_or(false, |a| a != cursor);
+                if has_sel || cursor > 0 {
                     if !snapshot_recorded {
                         self.record_history();
                         snapshot_recorded = true;
                     }
-                    chars.clear();
-                    cursor = 0;
-                    select_all = false;
-                    text_mutated = true;
-                } else if cursor > 0 {
-                    if !snapshot_recorded {
-                        self.record_history();
-                        snapshot_recorded = true;
+                    if !Self::delete_selected_range(&mut chars, &mut cursor, &mut anchor)
+                        && cursor > 0
+                    {
+                        chars.remove(cursor - 1);
+                        cursor -= 1;
                     }
-                    chars.remove(cursor - 1);
-                    cursor -= 1;
                     text_mutated = true;
                 }
             }
             Key::Named(Named::Delete) => {
-                if select_all {
+                let has_sel = anchor.map_or(false, |a| a != cursor);
+                if has_sel || cursor < chars.len() {
                     if !snapshot_recorded {
                         self.record_history();
                         snapshot_recorded = true;
                     }
-                    chars.clear();
-                    cursor = 0;
-                    select_all = false;
-                    text_mutated = true;
-                } else if cursor < chars.len() {
-                    if !snapshot_recorded {
-                        self.record_history();
-                        snapshot_recorded = true;
+                    if !Self::delete_selected_range(&mut chars, &mut cursor, &mut anchor)
+                        && cursor < chars.len()
+                    {
+                        chars.remove(cursor);
                     }
-                    chars.remove(cursor);
                     text_mutated = true;
                 }
             }
             Key::Named(Named::ArrowLeft) => {
-                if select_all {
-                    select_all = false;
-                    cursor = 0;
+                if !shift {
+                    if let Some(a) = anchor.filter(|&a| a != cursor) {
+                        cursor = a.min(cursor);
+                        anchor = None;
+                    } else {
+                        cursor = cursor.saturating_sub(1);
+                    }
                 } else {
-                    cursor = cursor.saturating_sub(1);
+                    let target = cursor.saturating_sub(1);
+                    Self::move_cursor_with_shift(&mut cursor, &mut anchor, target, true);
                 }
             }
             Key::Named(Named::ArrowRight) => {
-                if select_all {
-                    select_all = false;
-                    cursor = chars.len();
-                } else if cursor < chars.len() {
-                    cursor += 1;
+                if !shift {
+                    if let Some(a) = anchor.filter(|&a| a != cursor) {
+                        cursor = a.max(cursor);
+                        anchor = None;
+                    } else if cursor < chars.len() {
+                        cursor += 1;
+                    }
+                } else {
+                    let target = (cursor + 1).min(chars.len());
+                    Self::move_cursor_with_shift(&mut cursor, &mut anchor, target, true);
                 }
             }
             Key::Named(Named::ArrowUp) => {
-                select_all = false;
-                let lines = wrap_text_lines_with_ranges(&current_str, box_width_opt, font_size);
-                let (line_idx, caret_x) =
-                    locate_caret_in_wrapped_lines(&lines, cursor, font_size);
-                if line_idx > 0 {
-                    let line_step = font_size * 1.30;
-                    cursor = hit_test_caret_char_index(
-                        &lines,
-                        caret_x,
-                        (line_idx - 1) as f32 * line_step + 2.0,
-                        font_size,
-                    );
-                } else {
-                    cursor = 0;
-                }
+                let target = self
+                    .annotations
+                    .iter()
+                    .find(|a| a.id == ed.annotation_id)
+                    .and_then(|a| self.compute_editing_wrapped_lines(a))
+                    .map(|(lines, eff_font)| {
+                        let (line_idx, caret_x) =
+                            locate_caret_in_wrapped_lines(&lines, cursor, eff_font);
+                        if line_idx > 0 {
+                            let line_step = eff_font * 1.30;
+                            hit_test_caret_char_index(
+                                &lines,
+                                caret_x,
+                                (line_idx - 1) as f32 * line_step + eff_font * 0.2,
+                                eff_font,
+                            )
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0);
+                Self::move_cursor_with_shift(&mut cursor, &mut anchor, target, shift);
             }
             Key::Named(Named::ArrowDown) => {
-                select_all = false;
-                let lines = wrap_text_lines_with_ranges(&current_str, box_width_opt, font_size);
-                let (line_idx, caret_x) =
-                    locate_caret_in_wrapped_lines(&lines, cursor, font_size);
-                if line_idx + 1 < lines.len() {
-                    let line_step = font_size * 1.30;
-                    cursor = hit_test_caret_char_index(
-                        &lines,
-                        caret_x,
-                        (line_idx + 1) as f32 * line_step + 2.0,
-                        font_size,
-                    );
-                } else {
-                    cursor = chars.len();
-                }
+                let end_len = chars.len();
+                let target = self
+                    .annotations
+                    .iter()
+                    .find(|a| a.id == ed.annotation_id)
+                    .and_then(|a| self.compute_editing_wrapped_lines(a))
+                    .map(|(lines, eff_font)| {
+                        let (line_idx, caret_x) =
+                            locate_caret_in_wrapped_lines(&lines, cursor, eff_font);
+                        if line_idx + 1 < lines.len() {
+                            let line_step = eff_font * 1.30;
+                            hit_test_caret_char_index(
+                                &lines,
+                                caret_x,
+                                (line_idx + 1) as f32 * line_step + eff_font * 0.2,
+                                eff_font,
+                            )
+                        } else {
+                            end_len
+                        }
+                    })
+                    .unwrap_or(end_len);
+                Self::move_cursor_with_shift(&mut cursor, &mut anchor, target, shift);
             }
             Key::Named(Named::Home) => {
-                select_all = false;
-                while cursor > 0 && chars[cursor - 1] != '\n' {
-                    cursor -= 1;
+                let mut target = cursor;
+                while target > 0 && chars[target - 1] != '\n' {
+                    target -= 1;
                 }
+                Self::move_cursor_with_shift(&mut cursor, &mut anchor, target, shift);
             }
             Key::Named(Named::End) => {
-                select_all = false;
-                while cursor < chars.len() && chars[cursor] != '\n' {
-                    cursor += 1;
+                let mut target = cursor;
+                while target < chars.len() && chars[target] != '\n' {
+                    target += 1;
                 }
+                Self::move_cursor_with_shift(&mut cursor, &mut anchor, target, shift);
             }
             Key::Named(Named::Space) => {
                 if !snapshot_recorded {
                     self.record_history();
                     snapshot_recorded = true;
                 }
-                if select_all {
-                    chars.clear();
-                    cursor = 0;
-                    select_all = false;
-                }
+                Self::delete_selected_range(&mut chars, &mut cursor, &mut anchor);
                 chars.insert(cursor, ' ');
                 cursor += 1;
                 text_mutated = true;
@@ -827,11 +1086,7 @@ impl CanvasWorkspace {
                                 self.record_history();
                                 snapshot_recorded = true;
                             }
-                            if select_all {
-                                chars.clear();
-                                cursor = 0;
-                                select_all = false;
-                            }
+                            Self::delete_selected_range(&mut chars, &mut cursor, &mut anchor);
                             for ch in printable {
                                 chars.insert(cursor, ch);
                                 cursor += 1;
@@ -848,14 +1103,14 @@ impl CanvasWorkspace {
                 ed.annotation_id,
                 &chars,
                 cursor,
-                select_all,
+                anchor,
                 snapshot_recorded,
                 ed.initial_text,
                 ed.is_sticky,
             );
         } else if let Some(ref mut active) = self.editing_text {
             active.cursor_chars = cursor;
-            active.select_all = select_all;
+            active.selection_anchor = anchor;
             active.snapshot_recorded = snapshot_recorded;
         }
         true
@@ -867,7 +1122,7 @@ impl CanvasWorkspace {
         ann_id: AnnotationId,
         chars: &[char],
         cursor: usize,
-        select_all: bool,
+        selection_anchor: Option<usize>,
         snapshot_recorded: bool,
         initial_text: String,
         is_sticky: bool,
@@ -881,7 +1136,7 @@ impl CanvasWorkspace {
         self.editing_text = Some(ActiveTextEdit {
             annotation_id: ann_id,
             cursor_chars: cursor,
-            select_all,
+            selection_anchor,
             snapshot_recorded,
             initial_text,
             is_sticky,
@@ -985,11 +1240,11 @@ impl CanvasWorkspace {
         focus_after_insert: bool,
     ) -> usize {
         if assets.is_empty() {
-            self.dedup_registry = updated_registry;
+            self.dedup_registry = Arc::new(updated_registry);
             return 0;
         }
         let added = self.insert_prepared_batch(assets, anchor_world, focus_after_insert);
-        self.dedup_registry = updated_registry;
+        self.dedup_registry = Arc::new(updated_registry);
         added
     }
 
@@ -1038,7 +1293,7 @@ impl CanvasWorkspace {
             let z = self.next_z;
             self.next_z += 1;
 
-            self.items.push(CanvasItem::new(
+            let mut item = CanvasItem::new(
                 id,
                 asset.source,
                 pos,
@@ -1047,7 +1302,9 @@ impl CanvasWorkspace {
                 asset.file_size_bytes,
                 z,
                 asset.lod,
-            ));
+            );
+            item.dedup_fp = asset.dedup_fp;
+            self.items.push(item);
             self.selected.insert(id);
             added += 1;
         }
@@ -1094,18 +1351,24 @@ impl CanvasWorkspace {
         removed
     }
 
+    /// Мгновенно пересобирает реестр анти-дублей строго в оперативной памяти по кэшированным `dedup_fp`
+    /// (ноль чтений диска на UI-потоке даже на холстах с 1 000+ картинок!).
     fn rebuild_dedup_registry_from_current_items(&mut self) {
         let mut fresh = DedupRegistry::new();
-        for item in &self.items {
-            if !item.missing_source {
-                if let Ok(raw) = item.source.read_bytes() {
-                    let _ = fresh.accept_raw_bytes(DedupMode::Off, &raw);
-                }
-                let bmp = item.best_in_memory_bitmap();
-                let _ = fresh.accept_decoded_rgba(DedupMode::Off, &bmp.rgba, bmp.width, bmp.height);
+        for item in &mut self.items {
+            if item.missing_source {
+                continue;
             }
+            if item.dedup_fp.visual_phash.is_none() {
+                let bmp = &item.lod.thumb_bmp;
+                if bmp.width > 0 && bmp.height > 0 {
+                    item.dedup_fp.visual_phash =
+                        Some(compute_dct_phash(&bmp.rgba, bmp.width, bmp.height));
+                }
+            }
+            fresh.register_fingerprint(item.dedup_fp);
         }
-        self.dedup_registry = fresh;
+        self.dedup_registry = Arc::new(fresh);
     }
 
     /// Очищает уже размещённые на холсте карточки от дубликатов (с записью в `Undo` и сохранением оригиналов на диске).
@@ -1122,28 +1385,23 @@ impl CanvasWorkspace {
         let mut fresh_reg = DedupRegistry::new();
         let mut remove_ids = HashSet::new();
 
-        for item in &self.items {
+        for item in &mut self.items {
             if item.missing_source {
                 continue;
             }
-            let mut accepted = true;
-            if let Ok(raw) = item.source.read_bytes() {
-                if !fresh_reg.accept_raw_bytes(effective_mode, &raw) {
-                    accepted = false;
+            if item.dedup_fp.exact_hash.is_none() {
+                if let Ok(raw) = item.source.read_bytes() {
+                    item.dedup_fp.exact_hash = Some(compute_blake3(&raw));
                 }
             }
-            if accepted {
-                let bmp = item
-                    .lod
-                    .preview_bmp
-                    .as_ref()
-                    .unwrap_or(&item.lod.thumb_bmp);
-                if !fresh_reg.accept_decoded_rgba(effective_mode, &bmp.rgba, bmp.width, bmp.height)
-                {
-                    accepted = false;
+            if item.dedup_fp.visual_phash.is_none() {
+                let bmp = &item.lod.thumb_bmp;
+                if bmp.width > 0 && bmp.height > 0 {
+                    item.dedup_fp.visual_phash =
+                        Some(compute_dct_phash(&bmp.rgba, bmp.width, bmp.height));
                 }
             }
-            if !accepted {
+            if !fresh_reg.accept_fingerprint(effective_mode, item.dedup_fp) {
                 remove_ids.insert(item.id);
             }
         }
@@ -1162,7 +1420,7 @@ impl CanvasWorkspace {
         self.items.retain(|it| !remove_ids.contains(&it.id));
         self.selected.retain(|id| !remove_ids.contains(id));
         bake_orphaned_arrow_endpoints(&mut self.annotations, &self.items);
-        self.dedup_registry = fresh_reg;
+        self.dedup_registry = Arc::new(fresh_reg);
 
         self.last_status = Some(format!(
             "Убрано дубликатов с холста: {} (Ctrl+Z — вернуть)",
@@ -1380,32 +1638,149 @@ impl CanvasWorkspace {
         any.then_some((min, max))
     }
 
-    pub fn reconcile_lod_budget(&mut self) -> Vec<(CanvasItemId, MediaSource)> {
+    /// Управляет двухступенчатым бюджетом VRAM (`1024 px` и `FullRes 1:1`):
+    /// немедленно выгружает текстуры невидимых или мелких карточек и ставит в очередь самые крупные видимые кадры.
+    pub fn reconcile_lod_budget(&mut self) -> Vec<LodUpgradeRequest> {
         let (vis_min, vis_max) = self.camera.visible_world_bounds();
+        let vp_center = (vis_min + vis_max) * 0.5;
         let zoom = self.camera.zoom;
+        let max_prev = self.max_preview_textures.max(16);
+        let max_full = self.max_full_res_textures.max(4);
 
+        // 1. Выгрузка невидимых и мелких текстур `FullRes` и `Preview1024`
         for item in &mut self.items {
-            let visible = item.intersects_rect(vis_min, vis_max);
+            let is_crop_target = self.active_crop_id == Some(item.id);
+            let visible = is_crop_target || item.intersects_rect(vis_min, vis_max);
             let screen_max = item.size.x.max(item.size.y) * zoom;
+
             if !visible || screen_max <= 960.0 || item.has_nondestructive_transform() {
                 item.full_res = None;
+                item.full_res_loading = false;
+            }
+
+            if !visible || (!is_crop_target && screen_max <= 220.0) {
+                item.preview_1024 = None;
+                item.preview_1024_loading = false;
+                if !visible && item.lod.in_memory_original.is_none() {
+                    item.derived_cache.preview_entry = None;
+                }
             }
         }
 
-        let active_full_count = self.items.iter().filter(|it| it.full_res.is_some()).count();
-        let mut requests = Vec::new();
+        // 2. Если видимых `preview_1024` больше бюджета — выгружаем самые дальние от центра экрана
+        let mut active_prev_indices: Vec<(usize, f32)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                it.preview_1024.is_some()
+                    || (it.lod.in_memory_original.is_none()
+                        && it.derived_cache.preview_entry.is_some())
+            })
+            .map(|(idx, it)| (idx, (it.center() - vp_center).length_squared()))
+            .collect();
 
-        for item in &mut self.items {
-            if active_full_count + requests.len() >= self.max_full_res_textures.max(4) {
-                break;
+        if active_prev_indices.len() > max_prev {
+            active_prev_indices.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let excess = active_prev_indices.len() - max_prev;
+            for &(idx, _) in active_prev_indices.iter().take(excess) {
+                if self.active_crop_id == Some(self.items[idx].id) {
+                    continue;
+                }
+                self.items[idx].preview_1024 = None;
+                self.items[idx].preview_1024_loading = false;
+                if self.items[idx].lod.in_memory_original.is_none() {
+                    self.items[idx].derived_cache.preview_entry = None;
+                }
             }
-            if !item.intersects_rect(vis_min, vis_max) || item.has_nondestructive_transform() {
+        }
+
+        let mut active_prev_count = self
+            .items
+            .iter()
+            .filter(|it| {
+                it.preview_1024.is_some()
+                    || it.preview_1024_loading
+                    || (it.lod.in_memory_original.is_none()
+                        && it.derived_cache.preview_entry.is_some())
+            })
+            .count();
+        let mut active_full_count = self
+            .items
+            .iter()
+            .filter(|it| it.full_res.is_some() || it.full_res_loading)
+            .count();
+
+        // 3. Собираем кандидатов на догрузку, приоритизируя самые крупные на экране карточки
+        let mut candidates: Vec<(usize, f32, LodUpgradeTarget)> = Vec::new();
+        for (idx, item) in self.items.iter().enumerate() {
+            let is_crop_target = self.active_crop_id == Some(item.id);
+            if !is_crop_target && !item.intersects_rect(vis_min, vis_max) {
                 continue;
             }
-            let (_, should_upgrade) = item.select_best_handle(zoom);
-            if should_upgrade {
-                item.full_res_loading = true;
-                requests.push((item.id, item.source.clone()));
+            let screen_area = (item.size.x * zoom) * (item.size.y * zoom);
+
+            if is_crop_target
+                && item.preview_1024.is_none()
+                && !item.preview_1024_loading
+                && !item.missing_source
+                && item.original_dims.0.max(item.original_dims.1) > 256
+                && !matches!(item.source, MediaSource::Clipboard { .. })
+            {
+                candidates.push((idx, f32::MAX, LodUpgradeTarget::Preview1024));
+                continue;
+            }
+
+            let (_, upgrade_opt) = item.select_best_handle(zoom);
+            if let Some(target) = upgrade_opt {
+                candidates.push((idx, screen_area, target));
+            }
+        }
+
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut requests = Vec::new();
+        for (idx, _, target) in candidates {
+            if requests.len() >= 16 {
+                break;
+            }
+            match target {
+                LodUpgradeTarget::FullRes => {
+                    if active_full_count >= max_full {
+                        continue;
+                    }
+                    let item = &mut self.items[idx];
+                    item.full_res_loading = true;
+                    active_full_count += 1;
+                    requests.push(LodUpgradeRequest {
+                        item_id: item.id,
+                        source: item.source.clone(),
+                        target,
+                        rotation_deg: item.rotation_deg,
+                        flip_x: item.flip_x,
+                        flip_y: item.flip_y,
+                        crop_uv: item.crop_uv,
+                        transform_key: item.transform_key(),
+                    });
+                }
+                LodUpgradeTarget::Preview1024 | LodUpgradeTarget::TransformedPreview1024 => {
+                    if active_prev_count >= max_prev {
+                        continue;
+                    }
+                    let item = &mut self.items[idx];
+                    item.preview_1024_loading = true;
+                    active_prev_count += 1;
+                    requests.push(LodUpgradeRequest {
+                        item_id: item.id,
+                        source: item.source.clone(),
+                        target,
+                        rotation_deg: item.rotation_deg,
+                        flip_x: item.flip_x,
+                        flip_y: item.flip_y,
+                        crop_uv: item.crop_uv,
+                        transform_key: item.transform_key(),
+                    });
+                }
             }
         }
 
@@ -1651,12 +2026,13 @@ impl CanvasWorkspace {
                 let z = self.next_z;
                 self.next_z += 1;
 
-                let sticky = AnnotationItem::new_sticky(
+                let sticky = AnnotationItem::new_sticky_for_zoom(
                     id,
                     z,
                     world_pt,
                     self.active_color,
                     String::new(),
+                    self.camera.zoom,
                 );
                 self.annotations.push(sticky);
                 self.selected.clear();
@@ -1668,7 +2044,7 @@ impl CanvasWorkspace {
                 self.editing_text = Some(ActiveTextEdit {
                     annotation_id: id,
                     cursor_chars: 0,
-                    select_all: false,
+                    selection_anchor: None,
                     snapshot_recorded: true,
                     initial_text: String::new(),
                     is_sticky: true,
@@ -1688,12 +2064,13 @@ impl CanvasWorkspace {
                 let z = self.next_z;
                 self.next_z += 1;
 
-                let label = AnnotationItem::new_plain_text(
+                let label = AnnotationItem::new_plain_text_for_zoom(
                     id,
                     z,
                     world_pt,
                     self.active_color,
                     String::new(),
+                    self.camera.zoom,
                 );
                 self.annotations.push(label);
                 self.selected.clear();
@@ -1704,7 +2081,7 @@ impl CanvasWorkspace {
                 self.editing_text = Some(ActiveTextEdit {
                     annotation_id: id,
                     cursor_chars: 0,
-                    select_all: false,
+                    selection_anchor: None,
                     snapshot_recorded: true,
                     initial_text: String::new(),
                     is_sticky: false,
@@ -1719,39 +2096,33 @@ impl CanvasWorkspace {
                 self.open_text_editor_for(id);
                 false
             }
-            CanvasWidgetEvent::PositionInPlaceTextCaret { id, world_pt } => {
-                if let Some(ann) = self.annotations.iter().find(|a| a.id == id) {
-                    let caret_opt = match &ann.kind {
-                        AnnotationKind::StickyNote {
-                            position,
-                            size,
-                            text,
-                            font_size,
-                            ..
-                        } => {
-                            let lines = wrap_text_lines_with_ranges(text, Some(size.x), *font_size);
-                            let local_x = world_pt.x - (position.x + 12.0);
-                            let local_y = world_pt.y - (position.y + 16.6);
-                            Some(hit_test_caret_char_index(&lines, local_x, local_y, *font_size))
-                        }
-                        AnnotationKind::PlainText {
-                            position,
-                            text,
-                            font_size,
-                            ..
-                        } => {
-                            let lines = wrap_text_lines_with_ranges(text, None, *font_size);
-                            let local_x = world_pt.x - (position.x + 4.0);
-                            let local_y = world_pt.y - (position.y + 2.0);
-                            Some(hit_test_caret_char_index(&lines, local_x, local_y, *font_size))
-                        }
-                        _ => None,
-                    };
-                    if let (Some(new_caret), Some(ref mut ed)) = (caret_opt, &mut self.editing_text)
-                    {
+            CanvasWidgetEvent::PositionInPlaceTextCaret {
+                id,
+                world_pt,
+                extend_selection,
+            } => {
+                if let Some(new_caret) = self.hit_test_editing_char_index(id, world_pt) {
+                    if let Some(ref mut ed) = self.editing_text {
                         if ed.annotation_id == id {
-                            ed.cursor_chars = new_caret;
-                            ed.select_all = false;
+                            ed.set_cursor(new_caret, extend_selection);
+                        }
+                    }
+                }
+                false
+            }
+            CanvasWidgetEvent::SelectInPlaceWord { id, world_pt } => {
+                if let Some(char_idx) = self.hit_test_editing_char_index(id, world_pt) {
+                    if let Some(text) = self
+                        .annotations
+                        .iter()
+                        .find(|a| a.id == id)
+                        .and_then(|a| a.editable_text())
+                    {
+                        let (w_start, w_end) = find_word_bounds_at(text, char_idx);
+                        if let Some(ref mut ed) = self.editing_text {
+                            if ed.annotation_id == id {
+                                ed.select_range(w_start, w_end);
+                            }
                         }
                     }
                 }
@@ -1892,19 +2263,72 @@ impl CanvasWorkspace {
                 self.fit_all_or_selection(true);
                 true
             }
+            CanvasWidgetEvent::RightClickContext { .. } => false,
+        }
+    }
+
+    /// Определяет цель под курсором ПКМ, при необходимости переносит выделение на объект под курсором
+    /// и возвращает контекст для отображения меню.
+    pub fn prepare_context_menu_target(&mut self, world_pt: Vec2) -> ContextMenuTarget {
+        self.commit_text_edit();
+        self.toolbar_drag_spawn = None;
+
+        let tol_world = 7.0 / self.camera.zoom.max(0.05);
+        if let Some((ann_id, is_text_editable)) = self
+            .annotations
+            .iter()
+            .filter(|ann| ann.hit_test(world_pt, tol_world, &self.items, &self.annotations))
+            .max_by_key(|ann| ann.z_index)
+            .map(|ann| (ann.id, ann.editable_text().is_some()))
+        {
+            if !self.selected_annotations.contains(&ann_id) {
+                self.selected.clear();
+                self.selected_annotations.clear();
+                self.selected_annotations.insert(ann_id);
+            }
+            return ContextMenuTarget::CanvasAnnotation {
+                ann_id,
+                is_text_editable,
+            };
+        }
+
+        if let Some(item_id) = self
+            .items
+            .iter()
+            .filter(|item| item.contains_point(world_pt))
+            .max_by_key(|item| item.z_index)
+            .map(|item| item.id)
+        {
+            if !self.selected.contains(&item_id) {
+                self.selected.clear();
+                self.selected_annotations.clear();
+                self.selected.insert(item_id);
+            }
+            return ContextMenuTarget::CanvasImage {
+                item_id,
+                selected_photos: self.selected.len(),
+                has_transforms: self.selection_has_transforms(),
+                crop_active: self.active_crop_id == Some(item_id),
+            };
+        }
+
+        ContextMenuTarget::CanvasEmpty {
+            world_pt,
+            item_count: self.items.len(),
+            dedup_mode: self.dedup_mode,
         }
     }
 
     pub fn view<'a, Message: Clone + 'a>(
         &'a self,
-        mode: WorkspaceMode,
+        global_modifiers: Modifiers,
         map_canvas_event: fn(CanvasWidgetEvent) -> Message,
         map_ann_bar: fn(AnnotationBarAction) -> Message,
         on_add_files: Message,
         on_add_folder: Message,
     ) -> Element<'a, Message> {
         let canvas_layer = InfiniteCanvasWidget::view(
-            mode,
+            self.annotations_panel_open,
             &self.items,
             &self.selected,
             &self.annotations,
@@ -1912,7 +2336,6 @@ impl CanvasWorkspace {
             self.active_tool,
             self.active_color,
             self.active_thickness,
-            self.input_mode,
             self.is_hand_panning_mode(),
             self.toolbar_drag_spawn,
             self.editing_text.as_ref(),
@@ -1921,12 +2344,13 @@ impl CanvasWorkspace {
             &self.active_snap_guides,
             &self.active_gap_indicators,
             self.active_crop_id,
+            global_modifiers,
             map_canvas_event,
         );
 
         let mut layers: Vec<Element<'a, Message>> = vec![canvas_layer];
 
-        if self.items.is_empty() && self.annotations.is_empty() && mode == WorkspaceMode::Canvas {
+        if self.items.is_empty() && self.annotations.is_empty() && !self.annotations_panel_open {
             let hint_title = if self.is_importing {
                 "Многопоточная загрузка и построение LOD-пирамиды..."
             } else {
@@ -1986,7 +2410,29 @@ impl CanvasWorkspace {
         ann: &'a AnnotationItem,
         map_msg: fn(AnnotationBarAction) -> Message,
     ) -> Element<'a, Message> {
-        let curr_font = ann.font_size().unwrap_or(16.0).round() as u32;
+        let curr_font_f = ann.font_size().unwrap_or(16.0);
+        let curr_font = curr_font_f.round() as u32;
+        let font_step = Self::adaptive_font_step(curr_font_f);
+        let zoom_scale = (1.0 / self.camera.zoom.max(0.08)).clamp(1.0, 10.0);
+        let presets: [u32; 4] = if zoom_scale <= 1.35 {
+            [14, 18, 24, 36]
+        } else {
+            [
+                (14.0 * zoom_scale)
+                    .round()
+                    .clamp(MIN_ANNOTATION_FONT_SIZE, MAX_ANNOTATION_FONT_SIZE) as u32,
+                (20.0 * zoom_scale)
+                    .round()
+                    .clamp(MIN_ANNOTATION_FONT_SIZE, MAX_ANNOTATION_FONT_SIZE) as u32,
+                (28.0 * zoom_scale)
+                    .round()
+                    .clamp(MIN_ANNOTATION_FONT_SIZE, MAX_ANNOTATION_FONT_SIZE) as u32,
+                (42.0 * zoom_scale)
+                    .round()
+                    .clamp(MIN_ANNOTATION_FONT_SIZE, MAX_ANNOTATION_FONT_SIZE) as u32,
+            ]
+        };
+
         let is_editing = self
             .editing_text
             .as_ref()
@@ -2011,7 +2457,7 @@ impl CanvasWorkspace {
                 button(text("A-").size(12))
                     .padding([4, 7])
                     .style(dock_button(false))
-                    .on_press(map_msg(AnnotationBarAction::AdjustFontSize(-2.0))),
+                    .on_press(map_msg(AnnotationBarAction::AdjustFontSize(-font_step))),
             )
             .push(
                 text(format!("{} px", curr_font))
@@ -2022,10 +2468,10 @@ impl CanvasWorkspace {
                 button(text("A+").size(12))
                     .padding([4, 7])
                     .style(dock_button(false))
-                    .on_press(map_msg(AnnotationBarAction::AdjustFontSize(2.0))),
+                    .on_press(map_msg(AnnotationBarAction::AdjustFontSize(font_step))),
             );
 
-        for preset in [14u32, 18, 24, 36] {
+        for preset in presets {
             bar = bar.push(
                 button(text(format!("{}", preset)).size(11))
                     .padding([4, 6])
@@ -2076,5 +2522,146 @@ impl CanvasWorkspace {
                 left,
             })
             .into()
+    }
+}
+
+#[cfg(test)]
+mod step3_order_tests {
+    use super::*;
+
+    #[test]
+    fn test_ordered_sources_reading_order_top_to_bottom_left_to_right() {
+        let mut ws = CanvasWorkspace::new();
+        let dummy_bmp = crate::io::formats::RgbaBitmap {
+            width: 8,
+            height: 8,
+            rgba: vec![200u8; 8 * 8 * 4],
+        };
+        let lod = std::sync::Arc::new(crate::io::formats::build_lod_pyramid(&dummy_bmp));
+
+        let make_item = |id: u64, x: f32, y: f32| {
+            CanvasItem::new(
+                id,
+                MediaSource::Clipboard {
+                    id: id as usize,
+                    label: format!("img_{}.png", id),
+                },
+                Vec2::new(x, y),
+                Vec2::new(100.0, 100.0),
+                (8, 8),
+                256,
+                id as i64,
+                std::sync::Arc::clone(&lod),
+            )
+        };
+
+        ws.items.push(make_item(1, 320.0, 260.0));
+        ws.items.push(make_item(2, 40.0, 250.0));
+        ws.items.push(make_item(3, 300.0, 20.0));
+        ws.items.push(make_item(4, 20.0, 10.0));
+
+        let ids: Vec<u64> = ws
+            .ordered_sources_reading_order()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn test_inplace_text_selection_and_right_side_editing_cyrillic() {
+        use iced::keyboard::key::Code;
+
+        let mut ws = CanvasWorkspace::new();
+        ws.camera.zoom = 0.10;
+        ws.apply_widget_event(CanvasWidgetEvent::PlaceStickyAt(Vec2::new(100.0, 100.0)));
+        let ann_id = ws.annotations[0].id;
+
+        let init_font = ws.annotations[0].font_size().unwrap();
+        assert!(init_font > 100.0);
+
+        ws.handle_inplace_text_key(
+            &Key::Unidentified,
+            Physical::Code(Code::KeyA),
+            Modifiers::empty(),
+            Some("Привет мир"),
+        );
+        assert_eq!(ws.annotations[0].editable_text(), Some("Привет мир"));
+
+        ws.editing_text.as_mut().unwrap().set_cursor(6, false);
+        ws.handle_inplace_text_key(
+            &Key::Named(Named::Delete),
+            Physical::Code(Code::Delete),
+            Modifiers::empty(),
+            None,
+        );
+        assert_eq!(ws.annotations[0].editable_text(), Some("Приветмир"));
+
+        ws.handle_inplace_text_key(
+            &Key::Named(Named::End),
+            Physical::Code(Code::End),
+            Modifiers::SHIFT,
+            None,
+        );
+        assert_eq!(ws.editing_text.as_ref().unwrap().selection_range(9), Some((6, 9)));
+
+        ws.handle_inplace_text_key(
+            &Key::Unidentified,
+            Physical::Code(Code::KeyA),
+            Modifiers::empty(),
+            Some(" холст"),
+        );
+        assert_eq!(ws.annotations[0].editable_text(), Some("Привет холст"));
+
+        ws.set_selected_annotations_font_size(240.0);
+        assert!((ws.annotations[0].font_size().unwrap() - 240.0).abs() < 1e-3);
+        let _ = ann_id;
+    }
+
+    #[test]
+    fn test_lod_budget_handles_1000_items_with_eviction_and_priority() {
+        let mut ws = CanvasWorkspace::new();
+        ws.camera.sync_viewport_size(Vec2::new(1280.0, 720.0));
+        ws.camera.offset = Vec2::ZERO;
+        ws.camera.zoom = 1.0;
+        ws.max_preview_textures = 32;
+        ws.max_full_res_textures = 4;
+
+        let dummy_bmp = crate::io::formats::RgbaBitmap {
+            width: 16,
+            height: 16,
+            rgba: vec![160u8; 16 * 16 * 4],
+        };
+        let lod = Arc::new(crate::io::formats::build_lod_pyramid(&dummy_bmp));
+
+        for i in 0..1000u64 {
+            let col = (i % 40) as f32;
+            let row = (i / 40) as f32;
+            let pos = Vec2::new(col * 360.0, row * 360.0);
+            let item = CanvasItem::new(
+                i + 1,
+                MediaSource::DiskFile(PathBuf::from(format!("ref_{}.jpg", i))),
+                pos,
+                Vec2::new(340.0, 340.0),
+                (2048, 2048),
+                120_000,
+                (i + 1) as i64,
+                Arc::clone(&lod),
+            );
+            ws.items.push(item);
+        }
+
+        // Только видимые крупные карточки попадают в очередь (не более 16 за один тик)
+        let reqs = ws.reconcile_lod_budget();
+        assert!(!reqs.is_empty());
+        assert!(reqs.len() <= 16);
+        assert!(reqs.iter().all(|r| r.target == LodUpgradeTarget::Preview1024));
+
+        // Имитируем отдаление камеры далеко (обзор всех 1000 карточек) -> все preview_1024 выгружаются
+        ws.items[0].preview_1024 = Some(ws.items[0].lod.thumb_256.clone());
+        ws.camera.zoom = 0.08;
+        let reqs_far = ws.reconcile_lod_budget();
+        assert!(reqs_far.is_empty());
+        assert!(ws.items[0].preview_1024.is_none());
     }
 }

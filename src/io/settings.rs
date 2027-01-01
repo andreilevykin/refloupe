@@ -32,50 +32,6 @@ impl AppThemeMode {
     }
 }
 
-/// Режим интерпретации жестов тачпада и колеса мыши на холсте и в просмотрщике (Этап 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum CanvasInputMode {
-    /// Автоопределение: пиксельные и двухосевые дельты тачпада двигают холст, щипок (Ctrl+Wheel) и дискретное колесо мыши зумируют.
-    #[default]
-    Auto,
-    /// Режим ноутбука (как в FigJam / Miro): два пальца двигают холст по X/Y, щипок или Ctrl + два пальца зумируют.
-    TouchpadFigJam,
-    /// Классический режим мыши (как в PureRef): колесо зумирует, СКМ/ПКМ/Рука (H)/Space+ЛКМ двигают холст.
-    MousePureRef,
-}
-
-impl CanvasInputMode {
-    pub const ALL: [CanvasInputMode; 3] = [
-        CanvasInputMode::Auto,
-        CanvasInputMode::TouchpadFigJam,
-        CanvasInputMode::MousePureRef,
-    ];
-
-    pub fn next_cycle(self) -> Self {
-        match self {
-            CanvasInputMode::Auto => CanvasInputMode::TouchpadFigJam,
-            CanvasInputMode::TouchpadFigJam => CanvasInputMode::MousePureRef,
-            CanvasInputMode::MousePureRef => CanvasInputMode::Auto,
-        }
-    }
-
-    pub fn dock_label(self) -> &'static str {
-        match self {
-            CanvasInputMode::Auto => "Ввод: Авто",
-            CanvasInputMode::TouchpadFigJam => "Тачпад",
-            CanvasInputMode::MousePureRef => "Мышь",
-        }
-    }
-
-    pub fn settings_label_ru(self) -> &'static str {
-        match self {
-            CanvasInputMode::Auto => "Авто (Мышь + Тачпад)",
-            CanvasInputMode::TouchpadFigJam => "Тачпад (FigJam)",
-            CanvasInputMode::MousePureRef => "Мышь (PureRef)",
-        }
-    }
-}
-
 /// Действие по двойному клику левой кнопкой мыши в Просмотрщике.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DoubleClickBehavior {
@@ -132,8 +88,8 @@ impl From<SavedDedupSetting> for DedupMode {
 #[serde(default)]
 pub struct AppSettings {
     pub theme_mode: AppThemeMode,
-    pub canvas_input_mode: CanvasInputMode,
     pub ram_cache_limit_mb: u32,
+    pub import_pause_threshold_gb: u32,
     pub default_storage_mode: ProjectStorageMode,
     pub default_dedup: SavedDedupSetting,
     pub double_click_behavior: DoubleClickBehavior,
@@ -146,8 +102,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme_mode: AppThemeMode::Dark,
-            canvas_input_mode: CanvasInputMode::Auto,
             ram_cache_limit_mb: 2048,
+            import_pause_threshold_gb: 8,
             default_storage_mode: ProjectStorageMode::EmbedAll,
             default_dedup: SavedDedupSetting::ExactOnly,
             double_click_behavior: DoubleClickBehavior::ToggleFitOrActual,
@@ -167,8 +123,18 @@ impl AppSettings {
         ((self.ram_cache_limit_mb.clamp(512, 8192)) / 160).clamp(4, 48) as usize
     }
 
+    /// Лимит одновременно удерживаемых в VRAM средних текстур `1024 px` (только для видимых карточек).
+    pub fn max_canvas_preview_textures(&self) -> usize {
+        ((self.ram_cache_limit_mb.clamp(512, 8192)) / 16).clamp(32, 256) as usize
+    }
+
     pub fn viewer_retain_radius(&self) -> usize {
         ((self.ram_cache_limit_mb.clamp(512, 8192)) / 640).clamp(2, 10) as usize
+    }
+
+    /// Порог общего объёма пачки в байтах, свыше которого потоковый импорт ставится на паузу и спрашивает подтверждение (по умолчанию 8 ГБ).
+    pub fn import_pause_threshold_bytes(&self) -> u64 {
+        (self.import_pause_threshold_gb.clamp(1, 64) as u64) * 1024 * 1024 * 1024
     }
 }
 
@@ -213,6 +179,7 @@ pub fn save_settings(settings: &AppSettings) -> anyhow::Result<()> {
 
 fn sanitize_loaded_settings(mut s: AppSettings) -> AppSettings {
     s.ram_cache_limit_mb = s.ram_cache_limit_mb.clamp(512, 8192);
+    s.import_pause_threshold_gb = s.import_pause_threshold_gb.clamp(1, 64);
     s.slideshow_interval_secs = s.slideshow_interval_secs.clamp(1, 120);
     if s.github_update_repo.trim() == "refloupe/refloupe" {
         s.github_update_repo.clear();
@@ -225,17 +192,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_settings_json_roundtrip_and_budgets() {
+    fn test_settings_json_roundtrip_and_legacy_compat() {
         let mut s = AppSettings::default();
         s.theme_mode = AppThemeMode::Light;
-        s.canvas_input_mode = CanvasInputMode::TouchpadFigJam;
         s.ram_cache_limit_mb = 4096;
         let json = serde_json::to_string(&s).unwrap();
         let parsed: AppSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.theme_mode, AppThemeMode::Light);
-        assert_eq!(parsed.canvas_input_mode, CanvasInputMode::TouchpadFigJam);
         assert!(parsed.github_update_repo.is_empty());
         assert!(parsed.max_canvas_full_res_textures() >= 20);
         assert!(parsed.viewer_retain_radius() >= 5);
+
+        // Старый settings.json с удалённым полем `canvas_input_mode` должен читаться без сброса настроек
+        let legacy_json = r#"{"theme_mode":"NeutralGray","canvas_input_mode":"TouchpadFigJam","ram_cache_limit_mb":3072}"#;
+        let legacy: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.theme_mode, AppThemeMode::NeutralGray);
+        assert_eq!(legacy.ram_cache_limit_mb, 3072);
     }
 }

@@ -1,10 +1,11 @@
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use crate::canvas::annotations::{AnnotationId, AnnotationItem};
 use crate::canvas::item::{CanvasItem, CanvasItemId};
 use crate::io::dedup::DedupRegistry;
 
-const MAX_UNDO_STEPS: usize = 64;
+const MAX_UNDO_STEPS: usize = 40;
 
 /// Снимок состояния сцены холста (фотографии + весь слой пометок Miro + реестр анти-дублей).
 /// Благодаря `Arc<LodPyramid>` внутри `CanvasItem` клонирование снимка копирует только координаты и счётчики ссылок,
@@ -15,7 +16,7 @@ pub struct CanvasSnapshot {
     pub selected: HashSet<CanvasItemId>,
     pub annotations: Vec<AnnotationItem>,
     pub selected_annotations: HashSet<AnnotationId>,
-    pub dedup_registry: DedupRegistry,
+    pub dedup_registry: Arc<DedupRegistry>,
 }
 
 impl CanvasSnapshot {
@@ -24,13 +25,17 @@ impl CanvasSnapshot {
         selected: &HashSet<CanvasItemId>,
         annotations: &[AnnotationItem],
         selected_annotations: &HashSet<AnnotationId>,
-        dedup_registry: &DedupRegistry,
+        dedup_registry: &Arc<DedupRegistry>,
     ) -> Self {
         let mut lightweight_items = Vec::with_capacity(items.len());
         for item in items {
             let mut cloned = item.clone();
+            // Не удерживаем в истории Undo/Redo временные GPU-текстуры 1024px / full-res / derived
+            cloned.preview_1024 = None;
+            cloned.preview_1024_loading = false;
             cloned.full_res = None;
             cloned.full_res_loading = false;
+            cloned.derived_cache.clear();
             lightweight_items.push(cloned);
         }
         Self {
@@ -38,7 +43,7 @@ impl CanvasSnapshot {
             selected: selected.clone(),
             annotations: annotations.to_vec(),
             selected_annotations: selected_annotations.clone(),
-            dedup_registry: dedup_registry.clone(),
+            dedup_registry: Arc::clone(dedup_registry),
         }
     }
 }
@@ -61,7 +66,7 @@ impl HistoryStack {
         selected: &HashSet<CanvasItemId>,
         annotations: &[AnnotationItem],
         selected_annotations: &HashSet<AnnotationId>,
-        dedup_registry: &DedupRegistry,
+        dedup_registry: &Arc<DedupRegistry>,
     ) {
         if self.undo_stack.len() >= MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
@@ -82,7 +87,7 @@ impl HistoryStack {
         current_selected: &HashSet<CanvasItemId>,
         current_annotations: &[AnnotationItem],
         current_selected_annotations: &HashSet<AnnotationId>,
-        current_dedup_registry: &DedupRegistry,
+        current_dedup_registry: &Arc<DedupRegistry>,
     ) -> Option<CanvasSnapshot> {
         let prev = self.undo_stack.pop_back()?;
         self.redo_stack.push(CanvasSnapshot::capture(
@@ -101,7 +106,7 @@ impl HistoryStack {
         current_selected: &HashSet<CanvasItemId>,
         current_annotations: &[AnnotationItem],
         current_selected_annotations: &HashSet<AnnotationId>,
-        current_dedup_registry: &DedupRegistry,
+        current_dedup_registry: &Arc<DedupRegistry>,
     ) -> Option<CanvasSnapshot> {
         let next = self.redo_stack.pop()?;
         if self.undo_stack.len() >= MAX_UNDO_STEPS {
@@ -115,6 +120,16 @@ impl HistoryStack {
             current_dedup_registry,
         ));
         Some(next)
+    }
+
+    pub fn collect_embedded_ids(&self, out: &mut HashSet<u64>) {
+        for snap in self.undo_stack.iter().chain(self.redo_stack.iter()) {
+            for item in &snap.items {
+                if let Some(id) = item.source.embedded_id() {
+                    out.insert(id);
+                }
+            }
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -162,7 +177,7 @@ mod tests {
         let selected = HashSet::from([1]);
         let annotations = Vec::new();
         let selected_anns = HashSet::new();
-        let mut reg = DedupRegistry::new();
+        let mut reg = Arc::new(DedupRegistry::new());
 
         let mut history = HistoryStack::new();
         // Записываем состояние до поворота (0°) и до добавления нового файла в реестр дублей
@@ -170,7 +185,7 @@ mod tests {
 
         items[0].rotate_by_deg(90.0);
         assert!((items[0].rotation_deg - 90.0).abs() < 1e-3);
-        assert!(reg.accept_raw_bytes(DedupMode::ExactOnly, b"new_imported_bytes"));
+        assert!(Arc::make_mut(&mut reg).accept_raw_bytes(DedupMode::ExactOnly, b"new_imported_bytes"));
 
         // Ctrl + Z -> возвращает угол 0° и очищает реестр дублей от отменённого импорта
         let undone = history
@@ -179,7 +194,7 @@ mod tests {
         items = undone.items;
         reg = undone.dedup_registry;
         assert!(items[0].rotation_deg.abs() < 1e-3);
-        assert!(reg.accept_raw_bytes(DedupMode::ExactOnly, b"new_imported_bytes"));
+        assert!(Arc::make_mut(&mut reg).accept_raw_bytes(DedupMode::ExactOnly, b"new_imported_bytes"));
 
         // Ctrl + Y -> возвращает угол 90°
         let redone = history

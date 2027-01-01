@@ -7,8 +7,7 @@ use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path};
 use iced::widget::image::{FilterMethod, Handle};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
-use crate::canvas::widget::{classify_wheel_gesture, WheelGesture};
-use crate::io::settings::CanvasInputMode;
+use crate::canvas::widget::{is_right_drag_exceeded, TouchpadGestureDetector, WheelGesture};
 use crate::viewer::viewport::{Viewport, ZoomMode, MAX_ZOOM, MIN_ZOOM};
 
 const DOUBLE_CLICK_MAX_GAP: Duration = Duration::from_millis(300);
@@ -29,14 +28,29 @@ pub enum ViewerQuadEvent {
     DoubleClick {
         viewport_size: Vec2,
     },
+    RightClickContext {
+        cursor_local: Vec2,
+        viewport_size: Vec2,
+    },
 }
 
-/// Внутреннее состояние мыши/тачпада вьюпорта (перетаскивание, модификаторы и двойной клик).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum QuadDragKind {
+    #[default]
+    None,
+    Pan,
+    RightPending,
+}
+
+/// Внутреннее состояние мыши/тачпада вьюпорта (перетаскивание, ПКМ-меню, модификаторы и двойной клик).
 #[derive(Debug, Default)]
 pub struct QuadInteraction {
-    dragging: bool,
+    drag_kind: QuadDragKind,
+    press_origin: Point,
     last_cursor: Point,
     modifiers: Modifiers,
+    last_global_modifiers: Modifiers,
+    wheel_detector: TouchpadGestureDetector,
     last_left_click: Option<(Instant, Point)>,
 }
 
@@ -45,8 +59,8 @@ pub struct GpuImageQuad<'a, Message> {
     handle: &'a Handle,
     image_size: Vec2,
     viewport: &'a Viewport,
-    input_mode: CanvasInputMode,
     hand_pan_active: bool,
+    global_modifiers: Modifiers,
     on_event_map: fn(ViewerQuadEvent) -> Message,
 }
 
@@ -55,16 +69,16 @@ impl<'a, Message: 'a> GpuImageQuad<'a, Message> {
         handle: &'a Handle,
         image_size: Vec2,
         viewport: &'a Viewport,
-        input_mode: CanvasInputMode,
         hand_pan_active: bool,
+        global_modifiers: Modifiers,
         on_event_map: fn(ViewerQuadEvent) -> Message,
     ) -> Element<'a, Message> {
         Canvas::new(Self {
             handle,
             image_size,
             viewport,
-            input_mode,
             hand_pan_active,
+            global_modifiers,
             on_event_map,
         })
         .width(Length::Fill)
@@ -117,9 +131,21 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
     ) -> (canvas::event::Status, Option<Message>) {
         let vp_size = Vec2::new(bounds.width, bounds.height);
 
+        if self.global_modifiers != state.last_global_modifiers {
+            state.modifiers = self.global_modifiers;
+            state.last_global_modifiers = self.global_modifiers;
+        }
+
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 state.modifiers = mods;
+                (canvas::event::Status::Ignored, None)
+            }
+            Event::Keyboard(
+                keyboard::Event::KeyPressed { modifiers, .. }
+                | keyboard::Event::KeyReleased { modifiers, .. },
+            ) => {
+                state.modifiers = modifiers;
                 (canvas::event::Status::Ignored, None)
             }
 
@@ -128,7 +154,10 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
                     let Some(pos) = cursor.position_in(bounds) else {
                         return (canvas::event::Status::Ignored, None);
                     };
-                    match classify_wheel_gesture(delta, state.modifiers, self.input_mode) {
+                    match state
+                        .wheel_detector
+                        .classify(delta, state.modifiers, Instant::now())
+                    {
                         WheelGesture::Ignore => (canvas::event::Status::Ignored, None),
                         WheelGesture::Zoom { steps } => {
                             let msg = (self.on_event_map)(ViewerQuadEvent::WheelZoom {
@@ -148,9 +177,20 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
                     }
                 }
 
-                mouse::Event::ButtonPressed(mouse::Button::Middle | mouse::Button::Right) => {
+                mouse::Event::ButtonPressed(mouse::Button::Middle) => {
                     if let Some(pos) = cursor.position_in(bounds) {
-                        state.dragging = true;
+                        state.drag_kind = QuadDragKind::Pan;
+                        state.press_origin = pos;
+                        state.last_cursor = pos;
+                        return (canvas::event::Status::Captured, None);
+                    }
+                    (canvas::event::Status::Ignored, None)
+                }
+
+                mouse::Event::ButtonPressed(mouse::Button::Right) => {
+                    if let Some(pos) = cursor.position_in(bounds) {
+                        state.drag_kind = QuadDragKind::RightPending;
+                        state.press_origin = pos;
                         state.last_cursor = pos;
                         return (canvas::event::Status::Captured, None);
                     }
@@ -163,7 +203,8 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
                     };
 
                     if self.hand_pan_active {
-                        state.dragging = true;
+                        state.drag_kind = QuadDragKind::Pan;
+                        state.press_origin = pos;
                         state.last_cursor = pos;
                         return (canvas::event::Status::Captured, None);
                     }
@@ -174,7 +215,7 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
                         if now.saturating_duration_since(prev_time) <= DOUBLE_CLICK_MAX_GAP
                             && dist <= DOUBLE_CLICK_MAX_DIST
                         {
-                            state.dragging = false;
+                            state.drag_kind = QuadDragKind::None;
                             let msg = (self.on_event_map)(ViewerQuadEvent::DoubleClick {
                                 viewport_size: vp_size,
                             });
@@ -185,7 +226,8 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
                     state.last_left_click = Some((now, pos));
 
                     if self.can_pan_with_left_button(bounds) {
-                        state.dragging = true;
+                        state.drag_kind = QuadDragKind::Pan;
+                        state.press_origin = pos;
                         state.last_cursor = pos;
                         return (canvas::event::Status::Captured, None);
                     }
@@ -196,20 +238,43 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
                 mouse::Event::ButtonReleased(
                     mouse::Button::Left | mouse::Button::Middle | mouse::Button::Right,
                 ) => {
-                    if state.dragging {
-                        state.dragging = false;
-                        return (canvas::event::Status::Captured, None);
+                    let prev = std::mem::replace(&mut state.drag_kind, QuadDragKind::None);
+                    match prev {
+                        QuadDragKind::RightPending => {
+                            let msg = (self.on_event_map)(ViewerQuadEvent::RightClickContext {
+                                cursor_local: Vec2::new(state.press_origin.x, state.press_origin.y),
+                                viewport_size: vp_size,
+                            });
+                            (canvas::event::Status::Captured, Some(msg))
+                        }
+                        QuadDragKind::Pan => (canvas::event::Status::Captured, None),
+                        QuadDragKind::None => (canvas::event::Status::Ignored, None),
                     }
-                    (canvas::event::Status::Ignored, None)
                 }
 
                 mouse::Event::CursorMoved { .. } => {
-                    if !state.dragging {
+                    if state.drag_kind == QuadDragKind::None {
                         return (canvas::event::Status::Ignored, None);
                     }
                     let Some(pos) = cursor.position_in(bounds) else {
                         return (canvas::event::Status::Ignored, None);
                     };
+
+                    if state.drag_kind == QuadDragKind::RightPending {
+                        let start_v = Vec2::new(state.press_origin.x, state.press_origin.y);
+                        let curr_v = Vec2::new(pos.x, pos.y);
+                        if !is_right_drag_exceeded(start_v, curr_v) {
+                            return (canvas::event::Status::Captured, None);
+                        }
+                        state.drag_kind = QuadDragKind::Pan;
+                        state.last_cursor = pos;
+                        let msg = (self.on_event_map)(ViewerQuadEvent::Pan {
+                            delta: curr_v - start_v,
+                            viewport_size: vp_size,
+                        });
+                        return (canvas::event::Status::Captured, Some(msg));
+                    }
+
                     let delta = Vec2::new(pos.x - state.last_cursor.x, pos.y - state.last_cursor.y);
                     state.last_cursor = pos;
 
@@ -270,7 +335,7 @@ impl<'a, Message> canvas::Program<Message> for GpuImageQuad<'a, Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if state.dragging {
+        if state.drag_kind == QuadDragKind::Pan {
             mouse::Interaction::Grabbing
         } else if cursor.is_over(bounds) && self.can_pan_with_left_button(bounds) {
             mouse::Interaction::Grab
