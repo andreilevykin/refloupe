@@ -1,0 +1,31 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release
+      - name: Package portable archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/RefLoupe-Portable | Out-Null
+          Copy-Item target/release/refloupe.exe dist/RefLoupe-Portable/
+          Copy-Item README.md dist/RefLoupe-Portable/
+          Compress-Archive -Path dist/RefLoupe-Portable/* -DestinationPath refloupe-x86_64-pc-windows-msvc.zip -Force
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: refloupe-x86_64-pc-windows-msvc.zip
