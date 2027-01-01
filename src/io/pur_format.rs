@@ -81,8 +81,7 @@ pub fn load_pur_scene_with_progress_blocking(
 
     // PureRef 2.x: встроенный контейнер SQLite 3 с вынесенным в хвост файла началом первой страницы
     if let Some(sqlite_bytes) = reconstruct_pureref2_sqlite_bytes(&raw) {
-        drop(raw);
-        if let Ok(scene) = load_pur2_sqlite_scene(fname, &sqlite_bytes, tracker) {
+        if let Ok(scene) = load_pur2_sqlite_scene(fname, sqlite_bytes, tracker) {
             return Ok(scene);
         }
         if tracker.map_or(false, |t| t.is_cancelled()) {
@@ -92,6 +91,7 @@ pub fn load_pur_scene_with_progress_blocking(
 
     let is_probable_pur2 = detect_pureref_v2_header(&raw);
     let extracted = extract_pur_scene_payload(&raw, is_probable_pur2);
+    drop(raw);
     let carved_blobs = extracted.blobs;
 
     if carved_blobs.is_empty() {
@@ -788,7 +788,7 @@ fn extract_pur2_sqlite_blobs(sqlite_bytes: &[u8]) -> anyhow::Result<Vec<CarvedPu
 
 fn load_pur2_sqlite_scene(
     fname: &str,
-    sqlite_bytes: &[u8],
+    sqlite_bytes: Vec<u8>,
     tracker: Option<&ImportProgressTracker>,
 ) -> anyhow::Result<LoadedProjectScene> {
     struct RawImageRow {
@@ -815,7 +815,8 @@ fn load_pur2_sqlite_scene(
     }
 
     let (item_nodes, placements, raw_images, raw_notes) = {
-        let temp = TempSqliteGuard::from_bytes(sqlite_bytes)?;
+        let temp = TempSqliteGuard::from_bytes(&sqlite_bytes)?;
+        drop(sqlite_bytes);
         let conn = Connection::open(&temp.path)?;
 
         if !sql_table_exists(&conn, "images") {
