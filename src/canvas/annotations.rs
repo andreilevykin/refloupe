@@ -824,13 +824,11 @@ pub fn find_word_bounds_at(text: &str, char_idx: usize) -> (usize, usize) {
     let target_kind = is_word(chars[idx]);
 
     let mut start = idx;
-    while start > 0 && is_word(chars[start - 1]) == target_kind && chars[start - 1] != '
-' {
+    while start > 0 && is_word(chars[start - 1]) == target_kind && chars[start - 1] != '\n' {
         start -= 1;
     }
     let mut end = idx + 1;
-    while end < chars.len() && is_word(chars[end]) == target_kind && chars[end] != '
-' {
+    while end < chars.len() && is_word(chars[end]) == target_kind && chars[end] != '\n' {
         end += 1;
     }
     (start, end)
