@@ -2,6 +2,9 @@ name: Release Windows x64
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - "v*"
   workflow_dispatch:
@@ -9,17 +12,48 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  # Newest and high-risk tests run first (easy to update in one line before each release)
+  PRIORITY_TESTS: lossless_pack tile_cache micro64 rfb_lossless lod_pyramid pureref2_streaming global_wheel
+
 jobs:
-  build-windows:
+  test-fast:
+    name: Fast Unit Tests (Windows x64)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run unit tests (release profile)
-        run: cargo test --release
-      - name: Build release binary
+        with:
+          shared-key: test-fast
+
+      - name: Run newest and high-risk tests first
+        shell: bash
+        run: cargo test -- ${{ env.PRIORITY_TESTS }}
+
+      - name: Run full unit test suite
+        shell: bash
+        run: cargo test
+
+  build-release:
+    name: Build & Publish Release (Windows x64)
+    needs: test-fast
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-release
+
+      - name: Build optimized release binary
         run: cargo build --release
+
       - name: Package portable archive
         shell: pwsh
         run: |
@@ -27,11 +61,13 @@ jobs:
           Copy-Item target/release/refloupe.exe dist/RefLoupe-Portable/
           Copy-Item README.md dist/RefLoupe-Portable/
           Compress-Archive -Path dist/RefLoupe-Portable/* -DestinationPath refloupe-x86_64-pc-windows-msvc.zip -Force
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: refloupe-windows-x64
           path: refloupe-x86_64-pc-windows-msvc.zip
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
