@@ -24,14 +24,15 @@ use crate::canvas::export::{
     ExportOptions, ExportScope,
 };
 use crate::canvas::importer::{
-    decode_lod_upgrade_blocking, import_clipboard_to_canvas_blocking,
-    import_paths_to_canvas_with_options_blocking, prepare_single_source_blocking,
-    BatchImportOutcome, ImportProgressTracker, ImportResumeDecision, LodUpgradeOutput,
-    PreparedCanvasAsset,
+    decode_lod_upgrade_blocking, decode_micro64_batch_blocking,
+    import_clipboard_to_canvas_blocking, import_paths_to_canvas_with_options_blocking,
+    prepare_single_source_blocking, BatchImportOutcome, ImportProgressTracker,
+    ImportResumeDecision, LodUpgradeOutput, PreparedCanvasAsset,
 };
 use crate::canvas::item::{CanvasItemId, LodUpgradeTarget};
-use crate::canvas::transform::TransformCacheKey;
 use crate::canvas::layout::ArrangePreset;
+use crate::canvas::tile_cache::{bake_overview_tile_blocking, TileBakeResult};
+use crate::canvas::transform::TransformCacheKey;
 use crate::canvas::widget::{classify_wheel_gesture, CanvasWidgetEvent, WheelGesture};
 use crate::canvas::CanvasWorkspace;
 use crate::io::archive::list_archive_images;
@@ -42,12 +43,16 @@ use crate::io::converter::{
     BatchExportSummary, BatchGeometryMode, BatchResizeLimit,
 };
 use crate::io::dedup::DedupRegistry;
-use crate::io::formats::RgbaBitmap;
+use crate::io::formats::{LodPyramid, RgbaBitmap};
+use crate::io::lossless_pack::{
+    extract_originals_to_dir_blocking, ExtractOriginalJob, ExtractOriginalsSummary,
+    LosslessPackOptions,
+};
 use crate::io::metadata::{inspect_metadata_bytes, ImageMetadataReport};
 use crate::io::project_rfb::{
     clear_recovery_draft, has_recovery_draft, load_rfb_project_with_progress_blocking,
-    recovery_draft_path, save_recovery_draft_blocking, save_rfb_project_blocking,
-    LoadedProjectScene,
+    recovery_draft_path, save_recovery_draft_blocking, save_rfb_project_with_options_blocking,
+    LoadedProjectScene, RfbSaveSummary,
 };
 use crate::io::pur_format::{export_legacy_pur_blocking, load_pur_scene_with_progress_blocking};
 use crate::io::settings::{
@@ -182,7 +187,12 @@ pub enum Message {
     QuickSaveOrOpenProjectModal,
     ProjectModal(ProjectModalAction),
     ProjectSaveRfbPathPicked(Option<PathBuf>),
-    ProjectSaved(Result<(PathBuf, u64, u64), String>),
+    ProjectSaved(Result<(PathBuf, RfbSaveSummary, u64), String>),
+    ExtractOriginalsDirPicked {
+        only_selected: bool,
+        dir: Option<PathBuf>,
+    },
+    ExtractOriginalsFinished(u64, Result<ExtractOriginalsSummary, String>),
     ProjectExportPurPathPicked(Option<PathBuf>),
     PurExportFinished(Result<(PathBuf, u64), String>),
     AutoDraftTick,
@@ -213,6 +223,11 @@ pub enum Message {
         TransformCacheKey,
         Result<LodUpgradeOutput, String>,
     ),
+    CanvasMicro64BatchLoaded(
+        u64,
+        Vec<(CanvasItemId, Result<(Arc<LodPyramid>, (u32, u32)), String>)>,
+    ),
+    OverviewTileBaked(u64, TileBakeResult),
     LodDebounceTick,
     CanvasDeleteSelected,
     CanvasUndo,
@@ -292,8 +307,7 @@ pub struct RefLoupeApp {
     viewport: Viewport,
     slideshow: SlideshowController,
     viewer_hand_pan: bool,
-    viewer_space_pan_held: bool,
-    viewer_space_pan_dragged: bool,
+    viewer_space_held: bool,
     staging_viewer_to_canvas: bool,
 
     // Состояние Бесконечного холста
@@ -302,6 +316,7 @@ pub struct RefLoupeApp {
     import_generation: u64,
     canvas_scene_generation: u64,
     lod_in_flight: usize,
+    micro64_batch_in_flight: bool,
     lod_debounce_deadline: Option<Instant>,
 
     // Оконные флаги и модалки
@@ -321,6 +336,7 @@ pub struct RefLoupeApp {
     batch_export_status: Option<String>,
 
     project_modal_open: bool,
+    project_strip_metadata: bool,
     is_saving_project: bool,
     is_saving_autodraft: bool,
     recovery_available: bool,
@@ -366,14 +382,14 @@ impl RefLoupeApp {
             viewport: Viewport::new(),
             slideshow,
             viewer_hand_pan: false,
-            viewer_space_pan_held: false,
-            viewer_space_pan_dragged: false,
+            viewer_space_held: false,
             staging_viewer_to_canvas: false,
             canvas_workspace,
             active_import_tracker: None,
             import_generation: 0,
             canvas_scene_generation: 0,
             lod_in_flight: 0,
+            micro64_batch_in_flight: false,
             lod_debounce_deadline: None,
             menu_open: false,
             context_menu: None,
@@ -390,6 +406,7 @@ impl RefLoupeApp {
             batch_export_generation: 0,
             batch_export_status: None,
             project_modal_open: false,
+            project_strip_metadata: false,
             is_saving_project: false,
             is_saving_autodraft: false,
             recovery_available: has_recovery_draft(),
@@ -425,7 +442,7 @@ impl RefLoupeApp {
     }
 
     fn is_viewer_hand_active(&self) -> bool {
-        self.viewer_hand_pan || self.viewer_space_pan_held
+        self.viewer_hand_pan
     }
 
     pub fn title(&self) -> String {
@@ -509,8 +526,10 @@ impl RefLoupeApp {
 
         let need_lod_tick = self.mode == WorkspaceMode::Canvas
             && (self.lod_debounce_deadline.is_some()
-                || (self.lod_in_flight == 0
-                    && self.canvas_workspace.has_pending_placeholder_lods()));
+                || (!self.micro64_batch_in_flight
+                    && self.canvas_workspace.has_pending_placeholder_lods())
+                || (self.canvas_workspace.tile_cache.in_flight_count() == 0
+                    && self.canvas_workspace.has_pending_overview_tiles()));
         if need_lod_tick {
             subs.push(
                 iced::time::every(Duration::from_millis(50)).map(|_| Message::LodDebounceTick),
@@ -966,9 +985,6 @@ impl RefLoupeApp {
                         } => {
                             self.viewport.sync_bounds(viewport_size, img_size);
                             self.viewport.pan(delta);
-                            if self.viewer_space_pan_held {
-                                self.viewer_space_pan_dragged = true;
-                            }
                         }
                         ViewerQuadEvent::DoubleClick { viewport_size } => {
                             match self.settings.double_click_behavior {
@@ -1091,6 +1107,7 @@ impl RefLoupeApp {
                     return Task::none();
                 }
                 self.lod_in_flight = self.lod_in_flight.saturating_sub(1);
+                let mut lod_visual_changed = false;
                 if let Some(item) = self
                     .canvas_workspace
                     .items
@@ -1098,21 +1115,48 @@ impl RefLoupeApp {
                     .find(|it| it.id == item_id)
                 {
                     match target {
-                        LodUpgradeTarget::InitialLod => {
+                        LodUpgradeTarget::InitialMicro64 => {
                             item.thumb_256_loading = false;
                             match result {
-                                Ok(LodUpgradeOutput::InitialLod { lod, orig_dims }) => {
+                                Ok(LodUpgradeOutput::InitialMicro64 { lod, orig_dims }) => {
                                     item.lod = lod;
+                                    item.micro_only_lod = true;
                                     if orig_dims.0 > 0 && orig_dims.1 > 0 {
                                         item.original_dims = orig_dims;
                                     }
                                     if item.has_nondestructive_transform() {
                                         item.refresh_transform_cache(false);
                                     }
+                                    lod_visual_changed = true;
                                 }
                                 _ => {
                                     item.initial_lod_failed = true;
                                 }
+                            }
+                        }
+                        LodUpgradeTarget::InitialLod => {
+                            item.thumb_256_loading = false;
+                            match result {
+                                Ok(LodUpgradeOutput::InitialLod { lod, orig_dims }) => {
+                                    item.lod = lod;
+                                    item.micro_only_lod = false;
+                                    if orig_dims.0 > 0 && orig_dims.1 > 0 {
+                                        item.original_dims = orig_dims;
+                                    }
+                                    if item.has_nondestructive_transform() {
+                                        item.refresh_transform_cache(false);
+                                    }
+                                    lod_visual_changed = true;
+                                }
+                                _ => {
+                                    item.initial_lod_failed = true;
+                                }
+                            }
+                        }
+                        LodUpgradeTarget::Thumb256 => {
+                            item.thumb_256_loading = false;
+                            if let Ok(LodUpgradeOutput::Texture(handle)) = result {
+                                item.thumb_256 = Some(handle);
                             }
                         }
                         LodUpgradeTarget::FullRes => {
@@ -1139,7 +1183,67 @@ impl RefLoupeApp {
                         }
                     }
                 }
+                if lod_visual_changed {
+                    self.canvas_workspace.notify_item_lod_updated(item_id);
+                }
                 // Если камера сейчас неподвижна — сразу подхватываем следующую пачку видимых карточек / превью
+                if self.mode == WorkspaceMode::Canvas && self.lod_debounce_deadline.is_none() {
+                    return self.schedule_canvas_lod_upgrades();
+                }
+                Task::none()
+            }
+
+            Message::CanvasMicro64BatchLoaded(scene_gen, batch_results) => {
+                if scene_gen != self.canvas_scene_generation {
+                    return Task::none();
+                }
+                self.micro64_batch_in_flight = false;
+
+                let mut updated_ids: Vec<CanvasItemId> = Vec::with_capacity(batch_results.len());
+                let mut id_to_idx: std::collections::HashMap<CanvasItemId, usize> =
+                    std::collections::HashMap::with_capacity(self.canvas_workspace.items.len());
+                for (idx, it) in self.canvas_workspace.items.iter().enumerate() {
+                    id_to_idx.insert(it.id, idx);
+                }
+
+                for (item_id, res) in batch_results {
+                    if let Some(&idx) = id_to_idx.get(&item_id) {
+                        let item = &mut self.canvas_workspace.items[idx];
+                        item.thumb_256_loading = false;
+                        match res {
+                            Ok((lod, orig_dims)) => {
+                                item.lod = lod;
+                                item.micro_only_lod = true;
+                                if orig_dims.0 > 0 && orig_dims.1 > 0 {
+                                    item.original_dims = orig_dims;
+                                }
+                                if item.has_nondestructive_transform() {
+                                    item.refresh_transform_cache(false);
+                                }
+                                updated_ids.push(item_id);
+                            }
+                            Err(_) => {
+                                item.initial_lod_failed = true;
+                            }
+                        }
+                    }
+                }
+
+                for item_id in updated_ids {
+                    self.canvas_workspace.notify_item_lod_updated(item_id);
+                }
+
+                if self.mode == WorkspaceMode::Canvas && self.lod_debounce_deadline.is_none() {
+                    return self.schedule_canvas_lod_upgrades();
+                }
+                Task::none()
+            }
+
+            Message::OverviewTileBaked(scene_gen, baked) => {
+                if scene_gen != self.canvas_scene_generation {
+                    return Task::none();
+                }
+                self.canvas_workspace.apply_baked_overview_tile(baked);
                 if self.mode == WorkspaceMode::Canvas && self.lod_debounce_deadline.is_none() {
                     return self.schedule_canvas_lod_upgrades();
                 }
@@ -1277,6 +1381,9 @@ impl RefLoupeApp {
                     ContextMenuAction::OpenMetadataDrawer => {
                         self.drawer_open = true;
                         self.maybe_refresh_drawer_metadata()
+                    }
+                    ContextMenuAction::ExtractSelectedOriginals => {
+                        self.pick_extract_originals_dir(true)
                     }
                     ContextMenuAction::DeleteSelected => {
                         self.canvas_workspace.delete_selected();
@@ -1754,6 +1861,7 @@ impl RefLoupeApp {
                         self.canvas_scene_generation =
                             self.canvas_scene_generation.wrapping_add(1);
                         self.lod_in_flight = 0;
+                        self.micro64_batch_in_flight = false;
                         self.lod_debounce_deadline = None;
                         self.staging_viewer_to_canvas = false;
                         self.slideshow.stop();
@@ -1819,6 +1927,14 @@ impl RefLoupeApp {
                     self.canvas_workspace.project_storage_mode = m;
                     Task::none()
                 }
+                ProjectModalAction::ToggleStripMetadata => {
+                    self.project_strip_metadata = !self.project_strip_metadata;
+                    Task::none()
+                }
+                ProjectModalAction::ExtractAllOriginals => {
+                    self.project_modal_open = false;
+                    self.pick_extract_originals_dir(false)
+                }
                 ProjectModalAction::QuickSaveRfb => {
                     if let Some(existing_path) = self.canvas_workspace.current_project_path.clone()
                     {
@@ -1877,7 +1993,7 @@ impl RefLoupeApp {
             Message::ProjectSaved(result) => {
                 self.is_saving_project = false;
                 match result {
-                    Ok((path, byte_len, saved_rev)) => {
+                    Ok((path, summary, saved_rev)) => {
                         self.project_modal_open = false;
                         self.canvas_workspace.current_project_path = Some(path.clone());
                         let all_changes_saved =
@@ -1888,22 +2004,30 @@ impl RefLoupeApp {
                             .and_then(|s| s.to_str())
                             .unwrap_or("проект.rfb");
 
+                        let saved_pct = summary.saved_percent();
+                        let size_note = if saved_pct > 0 {
+                            format!(
+                                "{}, сжато на {}% без потерь",
+                                format_file_size(summary.file_size_bytes),
+                                saved_pct
+                            )
+                        } else {
+                            format_file_size(summary.file_size_bytes)
+                        };
+
                         if all_changes_saved {
                             clear_recovery_draft();
                             self.recovery_available = false;
-                            self.canvas_workspace.last_status = Some(format!(
-                                "Проект сохранён: {} ({})",
-                                fname,
-                                format_file_size(byte_len)
-                            ));
+                            self.canvas_workspace.last_status =
+                                Some(format!("Проект сохранён: {} ({})", fname, size_note));
                             if let Some(pending) = self.pending_unsaved_action.take() {
                                 return self.execute_pending_unsaved_action(pending);
                             }
                         } else {
                             self.pending_unsaved_action = None;
                             self.canvas_workspace.last_status = Some(format!(
-                                "Сохранено {}, но на холсте появились новые правки",
-                                fname
+                                "Сохранено {} ({}), но на холсте появились новые правки",
+                                fname, size_note
                             ));
                         }
                     }
@@ -1911,6 +2035,79 @@ impl RefLoupeApp {
                         self.pending_unsaved_action = None;
                         self.canvas_workspace.last_status =
                             Some(format!("Ошибка сохранения проекта: {}", err));
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ExtractOriginalsDirPicked { dir: None, .. } => Task::none(),
+            Message::ExtractOriginalsDirPicked {
+                only_selected,
+                dir: Some(dest_dir),
+            } => {
+                let jobs: Vec<ExtractOriginalJob> = self
+                    .canvas_workspace
+                    .items
+                    .iter()
+                    .filter(|it| !only_selected || self.canvas_workspace.selected.contains(&it.id))
+                    .map(ExtractOriginalJob::from_canvas_item)
+                    .collect();
+
+                if jobs.is_empty() {
+                    self.canvas_workspace.last_status =
+                        Some("Нет фотографий для извлечения".to_string());
+                    return Task::none();
+                }
+
+                let tracker = ImportProgressTracker::new("Извлечение оригиналов");
+                self.batch_export_generation = self.batch_export_generation.wrapping_add(1);
+                let gen_id = self.batch_export_generation;
+                self.active_batch_tracker = Some(Arc::clone(&tracker));
+                self.canvas_workspace.last_status = Some(format!(
+                    "Извлечение {} оригиналов в папку...",
+                    jobs.len()
+                ));
+
+                Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            extract_originals_to_dir_blocking(&dest_dir, jobs, Some(tracker))
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (gen_id, res)
+                    },
+                    |(g, res)| Message::ExtractOriginalsFinished(g, res),
+                )
+            }
+
+            Message::ExtractOriginalsFinished(gen_id, result) => {
+                if gen_id != self.batch_export_generation {
+                    return Task::none();
+                }
+                self.active_batch_tracker = None;
+                match result {
+                    Ok(summary) => {
+                        let dir_name = summary
+                            .dest_dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("папку");
+                        let mut msg = format!(
+                            "Извлечено в «{}»: {} фото ({})",
+                            dir_name,
+                            summary.extracted,
+                            format_file_size(summary.total_bytes)
+                        );
+                        if summary.failed > 0 {
+                            msg.push_str(&format!(" · ошибок: {}", summary.failed));
+                        }
+                        self.canvas_workspace.last_status = Some(msg);
+                    }
+                    Err(err) => {
+                        self.canvas_workspace.last_status =
+                            Some(format!("Ошибка извлечения оригиналов: {}", err));
                     }
                 }
                 Task::none()
@@ -2687,8 +2884,7 @@ impl RefLoupeApp {
 
             Message::WindowUnfocused => {
                 self.current_modifiers = Modifiers::empty();
-                self.viewer_space_pan_held = false;
-                self.viewer_space_pan_dragged = false;
+                self.viewer_space_held = false;
                 self.canvas_workspace.space_pan_held = false;
                 self.canvas_workspace.space_pan_dragged = false;
                 Task::none()
@@ -2697,14 +2893,7 @@ impl RefLoupeApp {
             Message::KeyReleased { key, modifiers } => {
                 self.current_modifiers = modifiers;
                 if matches!(key, Key::Named(Named::Space)) {
-                    if self.viewer_space_pan_held {
-                        let dragged = self.viewer_space_pan_dragged;
-                        self.viewer_space_pan_held = false;
-                        self.viewer_space_pan_dragged = false;
-                        if !dragged && self.mode == WorkspaceMode::Viewer {
-                            self.viewport.toggle_fit_or_actual();
-                        }
-                    }
+                    self.viewer_space_held = false;
                     if self.canvas_workspace.space_pan_held {
                         let dragged = self.canvas_workspace.space_pan_dragged;
                         self.canvas_workspace.space_pan_held = false;
@@ -2713,8 +2902,7 @@ impl RefLoupeApp {
                             && self.mode != WorkspaceMode::Viewer
                             && !self.canvas_workspace.is_editing_text()
                         {
-                            self.canvas_workspace.toggle_focus_primary_selection();
-                            return self.schedule_canvas_lod_upgrades();
+                            self.canvas_workspace.toggle_hand_mode();
                         }
                     }
                 }
@@ -2980,6 +3168,7 @@ impl RefLoupeApp {
         if self.project_modal_open {
             layers.push(view_project_modal(
                 self.canvas_workspace.project_storage_mode,
+                self.project_strip_metadata,
                 self.canvas_workspace.current_project_path.as_deref(),
                 self.canvas_workspace.items.len(),
                 self.canvas_workspace.annotations.len(),
@@ -3290,6 +3479,7 @@ impl RefLoupeApp {
         self.import_generation = self.import_generation.wrapping_add(1);
         self.canvas_scene_generation = self.canvas_scene_generation.wrapping_add(1);
         self.lod_in_flight = 0;
+        self.micro64_batch_in_flight = false;
         self.lod_debounce_deadline = None;
         self.staging_viewer_to_canvas = false;
         self.context_menu = None;
@@ -3486,33 +3676,74 @@ impl RefLoupeApp {
 
     fn schedule_canvas_lod_upgrades(&mut self) -> Task<Message> {
         const MAX_LOD_IN_FLIGHT: usize = 6;
-        let budget = MAX_LOD_IN_FLIGHT.saturating_sub(self.lod_in_flight);
-        let requests = self.canvas_workspace.reconcile_lod_budget_limited(budget);
-        if requests.is_empty() {
-            return Task::none();
+        const MICRO64_BATCH_SIZE: usize = 24;
+
+        let scene_gen = self.canvas_scene_generation;
+        let mut tasks: Vec<Task<Message>> = Vec::new();
+
+        // 1. Сверхбыстрый параллельный проход `64 px` для ленивых серых заглушек (по 24 фото за раз на всех ядрах)
+        if !self.micro64_batch_in_flight && self.canvas_workspace.has_pending_placeholder_lods() {
+            let micro_batch = self.canvas_workspace.claim_micro64_batch(MICRO64_BATCH_SIZE);
+            if !micro_batch.is_empty() {
+                self.micro64_batch_in_flight = true;
+                tasks.push(Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            decode_micro64_batch_blocking(micro_batch)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    move |results| Message::CanvasMicro64BatchLoaded(scene_gen, results),
+                ));
+            }
         }
 
-        self.lod_in_flight += requests.len();
-        let scene_gen = self.canvas_scene_generation;
-        let mut tasks = Vec::with_capacity(requests.len());
-        for req in requests {
-            let item_id = req.item_id;
-            let target = req.target;
-            let key = req.transform_key;
+        // 2. Запекание обзорных тайлов `512×512` (до 4 одновременно, от центра экрана наружу — без «кружка»!)
+        let is_light = self.is_light_mode();
+        let tile_jobs = self.canvas_workspace.plan_overview_tile_bakes(is_light, 4);
+        for job in tile_jobs {
             tasks.push(Task::perform(
                 async move {
-                    let res = tokio::task::spawn_blocking(move || {
-                        decode_lod_upgrade_blocking(req).map_err(|e| e.to_string())
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()));
-                    (item_id, target, key, res)
+                    tokio::task::spawn_blocking(move || bake_overview_tile_blocking(job))
+                        .await
+                        .ok()
                 },
-                move |(id, t, k, res)| Message::CanvasLodUpgraded(scene_gen, id, t, k, res),
+                move |res_opt| match res_opt {
+                    Some(baked) => Message::OverviewTileBaked(scene_gen, baked),
+                    None => Message::LodDebounceTick,
+                },
             ));
         }
 
-        Task::batch(tasks)
+        // 3. Индивидуальные чёткие ступени (`Thumb256`, `Preview1024`, `FullRes 1:1`) для приближённых карточек
+        let budget = MAX_LOD_IN_FLIGHT.saturating_sub(self.lod_in_flight);
+        let requests = self.canvas_workspace.reconcile_closeup_lod_budget_limited(budget);
+        if !requests.is_empty() {
+            self.lod_in_flight += requests.len();
+            for req in requests {
+                let item_id = req.item_id;
+                let target = req.target;
+                let key = req.transform_key;
+                tasks.push(Task::perform(
+                    async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            decode_lod_upgrade_blocking(req).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (item_id, target, key, res)
+                    },
+                    move |(id, t, k, res)| Message::CanvasLodUpgraded(scene_gen, id, t, k, res),
+                ));
+            }
+        }
+
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
     }
 
     fn build_viewer_media_from_canvas_clipboard(&self, source: &MediaSource) -> Option<LoadedMedia> {
@@ -3858,13 +4089,36 @@ impl RefLoupeApp {
         )
     }
 
+    fn pick_extract_originals_dir(&mut self, only_selected: bool) -> Task<Message> {
+        let title = if only_selected {
+            "Извлечь выделенные оригиналы в папку"
+        } else {
+            "Извлечь все оригиналы доски в папку"
+        };
+        Task::perform(
+            async move {
+                let dir = rfd::AsyncFileDialog::new()
+                    .set_title(title)
+                    .pick_folder()
+                    .await
+                    .map(|f| f.path().to_path_buf());
+                (only_selected, dir)
+            },
+            |(only_selected, dir)| Message::ExtractOriginalsDirPicked { only_selected, dir },
+        )
+    }
+
     fn spawn_save_rfb_to_path(&mut self, dest_path: PathBuf) -> Task<Message> {
         self.canvas_workspace.commit_text_edit();
         self.is_saving_project = true;
-        self.canvas_workspace.last_status = Some("Сохранение проекта .rfb...".to_string());
+        self.canvas_workspace.last_status =
+            Some("Lossless-упаковка и сохранение проекта .rfb...".to_string());
 
         let saved_rev = self.canvas_workspace.edit_revision;
         let storage_mode = self.canvas_workspace.project_storage_mode;
+        let pack_opts = LosslessPackOptions {
+            strip_metadata: self.project_strip_metadata,
+        };
         let items = self.canvas_workspace.items.clone();
         let anns = self.canvas_workspace.annotations.clone();
         let cam_off = self.canvas_workspace.camera.offset;
@@ -3875,7 +4129,7 @@ impl RefLoupeApp {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let bytes = save_rfb_project_blocking(
+                    let summary = save_rfb_project_with_options_blocking(
                         &dest_path,
                         storage_mode,
                         items,
@@ -3885,9 +4139,10 @@ impl RefLoupeApp {
                         dedup,
                         snap,
                         false,
+                        pack_opts,
                     )
                     .map_err(|e| e.to_string())?;
-                    Ok((dest_path, bytes, saved_rev))
+                    Ok((dest_path, summary, saved_rev))
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()))
@@ -4188,15 +4443,23 @@ impl RefLoupeApp {
             Key::Named(Named::Tab) => return self.switch_workspace_mode(self.mode.next_tab()),
             Key::Named(Named::Space) => {
                 if self.mode == WorkspaceMode::Viewer {
-                    if self.slideshow.active {
-                        self.slideshow.toggle();
-                    } else if let Some(player) = &mut self.anim_player {
-                        player.toggle_play();
-                    } else if !self.viewer_space_pan_held {
-                        self.viewer_space_pan_held = true;
-                        self.viewer_space_pan_dragged = false;
+                    if !self.viewer_space_held {
+                        self.viewer_space_held = true;
+                        // В режиме «Просмотр» Пробел управляет слайд-шоу (старт/пауза);
+                        // если открыт одиночный анимированный GIF/WebP без ленты — ставит/снимает паузу анимации.
+                        if !self.slideshow.active
+                            && self.viewer_sources.len() <= 1
+                            && self.canvas_workspace.items.len() < 2
+                        {
+                            if let Some(player) = &mut self.anim_player {
+                                player.toggle_play();
+                                return Task::none();
+                            }
+                        }
+                        return self.toggle_slideshow_with_feedback();
                     }
                 } else if !self.canvas_workspace.space_pan_held {
+                    // На Холсте Пробел управляет «Рукой»: зажатие+ЛКМ — временная ладонь, короткое нажатие — переключение режима.
                     self.canvas_workspace.space_pan_held = true;
                     self.canvas_workspace.space_pan_dragged = false;
                 }

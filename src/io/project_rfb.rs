@@ -1,7 +1,6 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +23,10 @@ use crate::io::formats::{
     build_lod_pyramid, build_missing_placeholder_bitmap, decode_for_canvas_lod,
     decode_static_image, LodPyramid, RgbaBitmap,
 };
+use crate::io::lossless_pack::{
+    encode_compact_lossless_preview, pack_lossless_bitmap, pack_lossless_bytes,
+    unpack_lossless_asset, LosslessPackOptions, COMP_NONE,
+};
 use crate::io::source::{register_embedded_asset, MediaSource};
 
 /// Режим хранения графики внутри проекта `.rfb`.
@@ -34,6 +37,25 @@ pub enum ProjectStorageMode {
     EmbedAll,
     /// Лёгкий файл проекта: хранит внешние ссылки на файлы и архивы на диске + лёгкие резервные мини-превью `preview_blob`.
     LinkExternal,
+}
+
+/// Сводка по сохранению проекта `.rfb` с реальным расчётом экономии места (без потерь).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RfbSaveSummary {
+    pub file_size_bytes: u64,
+    pub raw_assets_bytes: u64,
+    pub stored_assets_bytes: u64,
+}
+
+impl RfbSaveSummary {
+    /// Процент экономии места относительно исходного веса уникальных оригиналов (`0..=99`).
+    pub fn saved_percent(&self) -> u32 {
+        if self.raw_assets_bytes == 0 || self.stored_assets_bytes >= self.raw_assets_bytes {
+            return 0;
+        }
+        let saved = self.raw_assets_bytes - self.stored_assets_bytes;
+        (((saved as f64 / self.raw_assets_bytes as f64) * 100.0).round() as u32).min(99)
+    }
 }
 
 /// Полное загруженное состояние сцены (из `.rfb`, авточерновика `recovery.rfb` или `.pur`).
@@ -178,7 +200,7 @@ pub fn save_recovery_draft_blocking(
 }
 
 /// Атомарно сохраняет сцену холста и весь слой пометок в единый SQLite-файл `.rfb`
-/// с защитой от потери карточек, чьи внешние исходники временно недоступны.
+/// (совместимая обёртка с параметрами lossless-сжатия по умолчанию).
 #[allow(clippy::too_many_arguments)]
 pub fn save_rfb_project_blocking(
     dest_path: &Path,
@@ -191,13 +213,76 @@ pub fn save_rfb_project_blocking(
     magnetic_snap_enabled: bool,
     clear_draft_on_success: bool,
 ) -> anyhow::Result<u64> {
+    save_rfb_project_with_options_blocking(
+        dest_path,
+        storage_mode,
+        items,
+        annotations,
+        camera_offset,
+        camera_zoom,
+        dedup_mode,
+        magnetic_snap_enabled,
+        clear_draft_on_success,
+        LosslessPackOptions::default(),
+    )
+    .map(|summary| summary.file_size_bytes)
+}
+
+/// Атомарно сохраняет сцену холста и весь слой пометок в единый SQLite-файл `.rfb`
+/// с параллельной lossless-упаковкой на `rayon` (`Lossless WebP` + `Zstd` + опциональная очистка метаданных),
+/// укрупнёнными страницами SQLite (`16 КБ`) и `auto_vacuum = FULL`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_rfb_project_with_options_blocking(
+    dest_path: &Path,
+    storage_mode: ProjectStorageMode,
+    items: Vec<CanvasItem>,
+    annotations: Vec<AnnotationItem>,
+    camera_offset: Vec2,
+    camera_zoom: f32,
+    dedup_mode: DedupMode,
+    magnetic_snap_enabled: bool,
+    clear_draft_on_success: bool,
+    pack_opts: LosslessPackOptions,
+) -> anyhow::Result<RfbSaveSummary> {
     crate::io::atomic_write::ensure_not_in_sources(items.iter().map(|i| &i.source), dest_path)?;
+
+    // Предварительно группируем карточки по уникальному `MediaSource`, чтобы не паковать дубликаты повторно,
+    // и выполняем lossless-упаковку (`Lossless WebP` / `Zstd-9`) параллельно на всех ядрах CPU.
+    let mut unique_source_indices: Vec<usize> = Vec::new();
+    let mut source_to_slot: HashMap<MediaSource, usize> = HashMap::new();
+    let mut item_slot_map: Vec<usize> = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let slot = if let Some(&existing) = source_to_slot.get(&item.source) {
+            existing
+        } else {
+            let new_slot = unique_source_indices.len();
+            unique_source_indices.push(idx);
+            source_to_slot.insert(item.source.clone(), new_slot);
+            new_slot
+        };
+        item_slot_map.push(slot);
+    }
+
+    let prepared_unique: Vec<anyhow::Result<SerializedAssetRecord>> = unique_source_indices
+        .into_par_iter()
+        .map(|item_idx| serialize_item_asset(&items[item_idx], storage_mode, pack_opts))
+        .collect();
+    let mut serialized_slots: Vec<SerializedAssetRecord> =
+        Vec::with_capacity(prepared_unique.len());
+    for res in prepared_unique {
+        serialized_slots.push(res?);
+    }
+
     let tmp_guard = crate::io::atomic_write::TempSiblingPath::for_target(dest_path)?;
+    let mut raw_assets_bytes: u64 = 0;
+    let mut stored_assets_bytes: u64 = 0;
 
     {
         let mut conn = Connection::open(tmp_guard.path())?;
         conn.execute_batch(
-            "PRAGMA journal_mode = OFF;
+            "PRAGMA page_size = 16384;
+             PRAGMA auto_vacuum = FULL;
+             PRAGMA journal_mode = OFF;
              PRAGMA synchronous = NORMAL;
              CREATE TABLE project_meta (
                  key TEXT PRIMARY KEY,
@@ -265,11 +350,15 @@ pub fn save_rfb_project_blocking(
 
         let mut registered_assets: HashMap<String, bool> = HashMap::new();
 
-        for item in &items {
-            let prepared = serialize_item_asset(item, storage_mode)?;
+        for (item_idx, item) in items.iter().enumerate() {
+            let prepared = &serialized_slots[item_slot_map[item_idx]];
             let asset_key = prepared.asset_key.clone();
 
             if !registered_assets.contains_key(&asset_key) {
+                if let Some(ref blob) = prepared.blob_data {
+                    raw_assets_bytes = raw_assets_bytes.saturating_add(prepared.raw_size);
+                    stored_assets_bytes = stored_assets_bytes.saturating_add(blob.len() as u64);
+                }
                 tx.execute(
                     "INSERT INTO assets (
                         asset_key, source_kind, primary_path, secondary_entry,
@@ -286,8 +375,8 @@ pub fn save_rfb_project_blocking(
                         item.original_dims.1,
                         prepared.raw_size as i64,
                         prepared.compression,
-                        prepared.blob_data,
-                        prepared.preview_blob,
+                        prepared.blob_data.as_deref(),
+                        prepared.preview_blob.as_deref(),
                     ],
                 )?;
                 registered_assets.insert(asset_key.clone(), true);
@@ -338,7 +427,11 @@ pub fn save_rfb_project_blocking(
     }
 
     let final_size = std::fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
-    Ok(final_size)
+    Ok(RfbSaveSummary {
+        file_size_bytes: final_size,
+        raw_assets_bytes,
+        stored_assets_bytes,
+    })
 }
 
 /// Читает проект `.rfb` без внешнего трекера прогресса.
@@ -623,11 +716,9 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
 
     // 1. Встроенный полный блоб (EmbedAll или Clipboard / Embedded)
     if let Some(blob) = r.blob_opt {
-        let raw_bytes = if r.compression == "zstd" {
-            zstd::decode_all(Cursor::new(&blob)).ok()?
-        } else {
-            blob
-        };
+        let unpacked = unpack_lossless_asset(&r.compression, blob, &r.ext).ok()?;
+        let raw_bytes = unpacked.bytes;
+        let effective_ext = unpacked.effective_ext;
 
         let src = if r.source_kind == "disk" && !r.primary_path.is_empty() && Path::new(&r.primary_path).is_file() {
             MediaSource::DiskFile(PathBuf::from(&r.primary_path))
@@ -639,13 +730,21 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
             if candidate.read_bytes().is_ok() {
                 candidate
             } else {
-                register_embedded_asset(r.display_label.clone(), r.ext.clone(), raw_bytes.clone())
+                register_embedded_asset(
+                    r.display_label.clone(),
+                    effective_ext.clone(),
+                    raw_bytes.clone(),
+                )
             }
         } else {
-            register_embedded_asset(r.display_label.clone(), r.ext.clone(), raw_bytes.clone())
+            register_embedded_asset(
+                r.display_label.clone(),
+                effective_ext.clone(),
+                raw_bytes.clone(),
+            )
         };
 
-        if let Ok((decoded_dims, scaled_bmp)) = decode_for_canvas_lod(&r.ext, &raw_bytes) {
+        if let Ok((decoded_dims, scaled_bmp)) = decode_for_canvas_lod(&effective_ext, &raw_bytes) {
             let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
             let file_size = (r.raw_size.max(0) as u64).max(raw_bytes.len() as u64);
             return Some((
@@ -690,7 +789,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
         let fallback_bmp = r
             .preview_opt
             .as_deref()
-            .and_then(|png| decode_static_image("png", png).ok())
+            .and_then(decode_preview_blob_auto)
             .unwrap_or_else(|| build_missing_placeholder_bitmap(r.orig_w, r.orig_h));
         let lod = Arc::new(build_lod_pyramid(&fallback_bmp));
         return Some((
@@ -735,7 +834,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
         let fallback_bmp = r
             .preview_opt
             .as_deref()
-            .and_then(|png| decode_static_image("png", png).ok())
+            .and_then(decode_preview_blob_auto)
             .unwrap_or_else(|| build_missing_placeholder_bitmap(r.orig_w, r.orig_h));
         let lod = Arc::new(build_lod_pyramid(&fallback_bmp));
         return Some((
@@ -770,6 +869,15 @@ struct SerializedAssetRecord {
     preview_blob: Option<Vec<u8>>,
 }
 
+fn decode_preview_blob_auto(bytes: &[u8]) -> Option<RgbaBitmap> {
+    let ext = if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "png"
+    };
+    decode_static_image(ext, bytes).ok()
+}
+
 fn encode_bitmap_as_png(bmp: &RgbaBitmap) -> anyhow::Result<Vec<u8>> {
     let mut png_bytes = Vec::new();
     PngEncoder::new(&mut png_bytes).write_image(
@@ -784,6 +892,7 @@ fn encode_bitmap_as_png(bmp: &RgbaBitmap) -> anyhow::Result<Vec<u8>> {
 fn serialize_item_asset(
     item: &CanvasItem,
     mode: ProjectStorageMode,
+    pack_opts: LosslessPackOptions,
 ) -> anyhow::Result<SerializedAssetRecord> {
     let display_label = item.source.display_name();
     let mut ext = item.source.extension_lower();
@@ -795,7 +904,7 @@ fn serialize_item_asset(
         (MediaSource::DiskFile(p), ProjectStorageMode::LinkExternal) => {
             let key_raw = format!("link_disk:{}", p.to_string_lossy());
             let asset_key = blake3::hash(key_raw.as_bytes()).to_hex().to_string();
-            let preview_png = encode_bitmap_as_png(&item.lod.thumb_bmp).ok();
+            let preview_bytes = encode_compact_lossless_preview(&item.lod.thumb_bmp).ok();
             Ok(SerializedAssetRecord {
                 asset_key,
                 source_kind: "disk",
@@ -804,16 +913,16 @@ fn serialize_item_asset(
                 display_label,
                 ext,
                 raw_size: item.file_size_bytes,
-                compression: "none",
+                compression: COMP_NONE,
                 blob_data: None,
-                preview_blob: preview_png,
+                preview_blob: preview_bytes,
             })
         }
 
         (MediaSource::ArchiveEntry { archive, entry }, ProjectStorageMode::LinkExternal) => {
             let key_raw = format!("link_arc:{}::{}", archive.to_string_lossy(), entry);
             let asset_key = blake3::hash(key_raw.as_bytes()).to_hex().to_string();
-            let preview_png = encode_bitmap_as_png(&item.lod.thumb_bmp).ok();
+            let preview_bytes = encode_compact_lossless_preview(&item.lod.thumb_bmp).ok();
             Ok(SerializedAssetRecord {
                 asset_key,
                 source_kind: "archive",
@@ -822,15 +931,14 @@ fn serialize_item_asset(
                 display_label,
                 ext,
                 raw_size: item.file_size_bytes,
-                compression: "none",
+                compression: COMP_NONE,
                 blob_data: None,
-                preview_blob: preview_png,
+                preview_blob: preview_bytes,
             })
         }
 
         (MediaSource::Clipboard { id, .. }, _) => {
-            let png_bytes = encode_bitmap_as_png(item.best_in_memory_bitmap())?;
-            let raw_size = png_bytes.len() as u64;
+            let packed = pack_lossless_bitmap(item.best_in_memory_bitmap())?;
             Ok(SerializedAssetRecord {
                 asset_key: format!("clipboard_asset_{}", id),
                 source_kind: "embedded",
@@ -838,9 +946,9 @@ fn serialize_item_asset(
                 secondary_entry: String::new(),
                 display_label,
                 ext: "png".to_string(),
-                raw_size,
-                compression: "none",
-                blob_data: Some(png_bytes),
+                raw_size: packed.original_size,
+                compression: packed.compression,
+                blob_data: Some(packed.data),
                 preview_blob: None,
             })
         }
@@ -856,27 +964,13 @@ fn serialize_item_asset(
                 _ => (String::new(), String::new(), "embedded"),
             };
 
-            // Если внешний файл доступен — упаковываем его оригинальные байты без потерь.
-            // Если файл был перемещён или диск отключён во время сессии — НЕ падаем и НЕ теряем карточку,
-            // а сохраняем лучший буфер из памяти (или ссылку + preview_blob, если исходник помечен missing_source)!
+            // Если внешний или встроенный оригинал доступен — упаковываем его максимальным чисто-Rust lossless
+            // (`Lossless WebP` / `Zstd-9` / оригинал) строго без потери пикселей.
             if !item.missing_source {
                 if let Ok(raw_arc) = item.source.read_bytes() {
-                    let raw_size = raw_arc.len() as u64;
                     let hash = blake3::hash(&raw_arc).to_hex().to_string();
-                    let asset_key = match &item.source {
-                        MediaSource::Embedded { id, .. } => format!("embedded_asset_{}", id),
-                        _ => format!("blob:{}", hash),
-                    };
-
-                    let already_compressed = matches!(
-                        ext.as_str(),
-                        "jpg" | "jpeg" | "png" | "webp" | "avif" | "heic" | "heif" | "gif"
-                    );
-                    let (compression, blob_vec) = if already_compressed {
-                        ("none", (*raw_arc).clone())
-                    } else {
-                        ("zstd", zstd::encode_all(Cursor::new(raw_arc.as_slice()), 3)?)
-                    };
+                    let asset_key = format!("blob:{}", hash);
+                    let packed = pack_lossless_bytes(&raw_arc, &ext, pack_opts);
 
                     return Ok(SerializedAssetRecord {
                         asset_key,
@@ -885,19 +979,18 @@ fn serialize_item_asset(
                         secondary_entry,
                         display_label,
                         ext,
-                        raw_size,
-                        compression,
-                        blob_data: Some(blob_vec),
+                        raw_size: packed.original_size,
+                        compression: packed.compression,
+                        blob_data: Some(packed.data),
                         preview_blob: None,
                     });
                 }
             }
 
             // Резервный путь при недоступном внешнем источнике во время EmbedAll:
-            // сохраняем карточку с путём и резервным превью (чтобы при возврате файла на место он снова подхватился,
-            // а на другом ПК карточка оставалась видимой!).
-            let fallback_png = encode_bitmap_as_png(item.best_in_memory_bitmap())?;
-            let hash = blake3::hash(&fallback_png).to_hex().to_string();
+            // сохраняем карточку с путём и компактным lossless-превью.
+            let packed_fb = pack_lossless_bitmap(item.best_in_memory_bitmap())?;
+            let hash = blake3::hash(&packed_fb.data).to_hex().to_string();
             if matches!(item.source, MediaSource::DiskFile(_) | MediaSource::ArchiveEntry { .. })
                 && item.missing_source
             {
@@ -911,12 +1004,11 @@ fn serialize_item_asset(
                     display_label,
                     ext,
                     raw_size: item.file_size_bytes,
-                    compression: "none",
+                    compression: COMP_NONE,
                     blob_data: None,
-                    preview_blob: Some(fallback_png),
+                    preview_blob: Some(packed_fb.data),
                 })
             } else {
-                let raw_size = fallback_png.len() as u64;
                 Ok(SerializedAssetRecord {
                     asset_key: format!("fallback_blob:{}", hash),
                     source_kind,
@@ -924,9 +1016,9 @@ fn serialize_item_asset(
                     secondary_entry,
                     display_label,
                     ext: "png".to_string(),
-                    raw_size,
-                    compression: "none",
-                    blob_data: Some(fallback_png),
+                    raw_size: packed_fb.original_size,
+                    compression: packed_fb.compression,
+                    blob_data: Some(packed_fb.data),
                     preview_blob: None,
                 })
             }
@@ -1300,6 +1392,126 @@ mod tests {
         assert!((loaded_restored.items[0].crop_uv[0] - 0.15).abs() < 1e-4);
 
         let _ = std::fs::remove_file(&ext_photo_path);
+        let _ = std::fs::remove_file(&rfb_path);
+    }
+
+    #[test]
+    fn test_rfb_lossless_webp_pack_saves_space_and_restores_exact_pixels() {
+        use image::codecs::bmp::BmpEncoder;
+        use std::io::Cursor;
+
+        let tmp_dir = std::env::temp_dir();
+        let src_bmp_path = tmp_dir.join("refloupe_lossless_src_v13.bmp");
+        let src_png_path = tmp_dir.join("refloupe_lossless_src_v13.png");
+        let rfb_path = tmp_dir.join("refloupe_lossless_packed_v13.rfb");
+
+        // 1. Несжатый 160×120 BMP (~76 КБ) — гарантированно сжимается > 70% без единой потери пикселя
+        let mut rgba_bmp = Vec::with_capacity(160 * 120 * 4);
+        for y in 0..120u32 {
+            for x in 0..160u32 {
+                rgba_bmp.extend_from_slice(&[
+                    ((x * 255) / 160) as u8,
+                    ((y * 255) / 120) as u8,
+                    (((x + y) * 255) / 280) as u8,
+                    255,
+                ]);
+            }
+        }
+        let bmp1 = RgbaBitmap {
+            width: 160,
+            height: 120,
+            rgba: rgba_bmp.clone(),
+        };
+        let mut bmp_cur = Cursor::new(Vec::new());
+        BmpEncoder::new(&mut bmp_cur)
+            .write_image(&bmp1.rgba, bmp1.width, bmp1.height, ColorType::Rgba8.into())
+            .unwrap();
+        let raw_bmp_bytes = bmp_cur.into_inner();
+        std::fs::write(&src_bmp_path, &raw_bmp_bytes).unwrap();
+
+        // 2. Полупрозрачный 64×48 PNG (проверяем сохранность альфа-канала при roundtrip в .rfb)
+        let mut rgba_png = Vec::with_capacity(64 * 48 * 4);
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let a = if (x + y) % 5 == 0 { 190 } else { 255 };
+                rgba_png.extend_from_slice(&[(x * 4) as u8, (y * 5) as u8, 120, a]);
+            }
+        }
+        let bmp2 = RgbaBitmap {
+            width: 64,
+            height: 48,
+            rgba: rgba_png.clone(),
+        };
+        let raw_png_bytes = encode_bitmap_as_png(&bmp2).unwrap();
+        std::fs::write(&src_png_path, &raw_png_bytes).unwrap();
+
+        let item1 = CanvasItem::new(
+            11,
+            MediaSource::DiskFile(src_bmp_path.clone()),
+            Vec2::new(10.0, 20.0),
+            Vec2::new(160.0, 120.0),
+            (160, 120),
+            raw_bmp_bytes.len() as u64,
+            1,
+            Arc::new(build_lod_pyramid(&bmp1)),
+        );
+        let item2 = CanvasItem::new(
+            12,
+            MediaSource::DiskFile(src_png_path.clone()),
+            Vec2::new(200.0, 20.0),
+            Vec2::new(64.0, 48.0),
+            (64, 48),
+            raw_png_bytes.len() as u64,
+            2,
+            Arc::new(build_lod_pyramid(&bmp2)),
+        );
+
+        let summary = save_rfb_project_with_options_blocking(
+            &rfb_path,
+            ProjectStorageMode::EmbedAll,
+            vec![item1, item2],
+            Vec::new(),
+            Vec2::ZERO,
+            1.0,
+            DedupMode::ExactOnly,
+            true,
+            false,
+            LosslessPackOptions {
+                strip_metadata: true,
+            },
+        )
+        .unwrap();
+
+        assert!(summary.stored_assets_bytes < summary.raw_assets_bytes);
+        assert!(summary.saved_percent() >= 50);
+
+        // Удаляем исходники, чтобы гарантированно читать строго из lossless-блобов внутри .rfb!
+        let _ = std::fs::remove_file(&src_bmp_path);
+        let _ = std::fs::remove_file(&src_png_path);
+
+        let loaded = load_rfb_project_blocking(&rfb_path, false).unwrap();
+        assert_eq!(loaded.items.len(), 2);
+        assert!(!loaded.items[0].missing_source);
+        assert!(!loaded.items[1].missing_source);
+
+        let raw1 = loaded.items[0].source.read_bytes().unwrap();
+        let (restored_bmp, ext1) =
+            crate::io::lossless_pack::restore_original_bytes_for_ext(&raw1, "bmp").unwrap();
+        assert_eq!(ext1, "bmp");
+        assert_eq!(
+            image::load_from_memory(&restored_bmp).unwrap().to_rgba8().into_raw(),
+            rgba_bmp
+        );
+
+        let raw2 = loaded.items[1].source.read_bytes().unwrap();
+        let (restored_png, ext2) =
+            crate::io::lossless_pack::restore_original_bytes_for_ext(&raw2, "png").unwrap();
+        assert_eq!(ext2, "png");
+        assert_eq!(
+            image::load_from_memory(&restored_png).unwrap().to_rgba8().into_raw(),
+            rgba_png
+        );
+
         let _ = std::fs::remove_file(&rfb_path);
     }
 }

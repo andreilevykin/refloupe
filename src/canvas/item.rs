@@ -17,8 +17,12 @@ pub type CanvasItemId = u64;
 /// Уровень детализации текстуры, запрашиваемый асинхронно по бюджету VRAM для видимых карточек.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LodUpgradeTarget {
-    /// Первичная фоновая подгрузка базовой пирамиды (`64 px` + `avg_rgb` + `256 px`) для ленивой серой заглушки (как в PureRef).
+    /// Сверхбыстрая пачечная подгрузка микро-превью `<= 64 px` + `avg_rgb` для тысяч серых заглушек на обзоре.
+    InitialMicro64,
+    /// Первичная фоновая подгрузка базовой пирамиды (`64 px` + `avg_rgb` + `256 px`) для ленивой серой заглушки.
     InitialLod,
+    /// Догрузка чёткого превью `<= 256 px` при приближении карточки, ранее загруженной быстрым `64 px`-проходом.
+    Thumb256,
     /// Чёткое превью `<= 1024 px` для обычной карточки.
     Preview1024,
     /// Чёткое превью `<= 1024 px` с применённым `Crop / Rotate / Flip`.
@@ -61,6 +65,9 @@ pub struct CanvasItem {
     /// Динамическая текстура `<= 256 px` — заполняется фоновой подгрузкой для ленивых карточек (например, 9 ГБ `.pur`) и выгружается при отдалении.
     pub thumb_256: Option<Handle>,
     pub thumb_256_loading: bool,
+    /// `true`, если базовая пирамида `lod` была быстро декодирована до `<= 64 px` (проход `InitialMicro64`),
+    /// поэтому при приближении (`> 68 px`) нужно подгрузить чёткую текстуру `thumb_256`.
+    pub micro_only_lod: bool,
     pub initial_lod_failed: bool,
     /// Кэш производных GPU-текстур для трансформированных карточек.
     pub derived_cache: DerivedTransformCache,
@@ -102,6 +109,7 @@ impl CanvasItem {
             lod,
             thumb_256: None,
             thumb_256_loading: false,
+            micro_only_lod: false,
             initial_lod_failed: false,
             derived_cache: DerivedTransformCache::default(),
             preview_1024: None,
@@ -380,8 +388,18 @@ impl CanvasItem {
             return (&self.lod.micro_64, None);
         }
 
-        // Ступень 3 (68..=270 px на экране): базовое превью 256 px
+        // Ступень 3 (68..=270 px на экране): базовое превью 256 px (или апгрейд с быстрого 64px-прохода)
         if screen_max_side <= 270.0 {
+            if self.micro_only_lod && self.thumb_256.is_none() {
+                let can_upgrade_256 = orig_max > 64
+                    && !self.missing_source
+                    && !self.thumb_256_loading
+                    && !is_clipboard;
+                return (
+                    &self.lod.micro_64,
+                    can_upgrade_256.then_some(LodUpgradeTarget::Thumb256),
+                );
+            }
             return (thumb256, None);
         }
 

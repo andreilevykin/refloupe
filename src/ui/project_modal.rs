@@ -15,6 +15,8 @@ use crate::ui::theme::{
 #[derive(Debug, Clone)]
 pub enum ProjectModalAction {
     SetStorageMode(ProjectStorageMode),
+    ToggleStripMetadata,
+    ExtractAllOriginals,
     QuickSaveRfb,
     SaveRfbAs,
     ExportLegacyPur,
@@ -28,8 +30,10 @@ fn backdrop_style(_theme: &Theme) -> container::Style {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view_project_modal<'a, Message: Clone + 'a>(
     storage_mode: ProjectStorageMode,
+    strip_metadata: bool,
     current_project_path: Option<&'a Path>,
     photo_count: usize,
     annotation_count: usize,
@@ -72,7 +76,7 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
     };
 
     let embed_active = storage_mode == ProjectStorageMode::EmbedAll;
-    let embed_sub = text("Автономный контейнер SQLite: удобно переносить на другой ПК, внешние папки не нужны.")
+    let embed_sub = text("Автономный SQLite с lossless-упаковкой (Lossless WebP + Zstd-9): без потери пикселей и дублей, удобно переносить на другой ПК.")
         .size(11);
     let embed_sub_styled: Element<'a, Message> = if embed_active {
         embed_sub.color(Color::from_rgba(1.0, 1.0, 1.0, 0.88)).into()
@@ -82,7 +86,7 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
 
     let embed_btn = button(
         column![
-            text("Встроить все фото внутрь одного файла (.rfb)").size(13),
+            text("Встроить все фото без потерь в один файл (.rfb)").size(13),
             embed_sub_styled,
         ]
         .spacing(2),
@@ -95,7 +99,7 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
     )));
 
     let link_active = storage_mode == ProjectStorageMode::LinkExternal;
-    let link_sub = text("Лёгкий файл + встроенные резервные мини-превью: сохраняется мгновенно и не теряет ссылки, даже если диск временно отключён.")
+    let link_sub = text("Лёгкий файл + компактные резервные мини-превью 64 px: сохраняется мгновенно и не теряет ссылки, даже если диск временно отключён.")
         .size(11);
     let link_sub_styled: Element<'a, Message> = if link_active {
         link_sub.color(Color::from_rgba(1.0, 1.0, 1.0, 0.88)).into()
@@ -117,20 +121,49 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
         ProjectStorageMode::LinkExternal,
     )));
 
-    let mut actions = row![].spacing(8).align_y(Alignment::Center);
+    let strip_state_label = if strip_metadata { "Вкл" } else { "Выкл" };
+    let strip_row = row![
+        column![
+            text("Убирать скрытый мусор метаданных (EXIF / XMP / Photoshop)")
+                .size(12)
+                .style(primary_text),
+            text("Срезает служебные превью и историю правок в JPG/PNG без перекодирования пикселей.")
+                .size(11)
+                .style(muted_text),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        button(text(strip_state_label).size(12))
+            .padding([6, 12])
+            .style(dock_button(strip_metadata))
+            .on_press(map_msg(ProjectModalAction::ToggleStripMetadata)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
 
-    let pur_btn = button(text("Экспорт в .pur (Legacy)").size(12))
-        .padding([8, 11])
-        .style(dock_button(false));
-
-    let save_as_btn = button(text("Сохранить .rfb как...").size(13))
-        .padding([8, 13])
-        .style(dock_button(current_project_path.is_none()));
-
+    let mut utility_row = row![].spacing(8).align_y(Alignment::Center);
     if !is_saving {
-        actions = actions.push(pur_btn.on_press(map_msg(ProjectModalAction::ExportLegacyPur)));
-        actions = actions.push(horizontal_space());
-        actions = actions.push(save_as_btn.on_press(map_msg(ProjectModalAction::SaveRfbAs)));
+        if photo_count > 0 {
+            let extract_btn = button(text("Извлечь все оригиналы в папку...").size(12))
+                .padding([7, 11])
+                .style(dock_button(false))
+                .on_press(map_msg(ProjectModalAction::ExtractAllOriginals));
+            utility_row = utility_row.push(extract_btn);
+        }
+        let pur_btn = button(text("Экспорт в .pur (Legacy)").size(12))
+            .padding([7, 11])
+            .style(dock_button(false))
+            .on_press(map_msg(ProjectModalAction::ExportLegacyPur));
+        utility_row = utility_row.push(horizontal_space()).push(pur_btn);
+    }
+
+    let mut actions = row![].spacing(8).align_y(Alignment::Center);
+    if !is_saving {
+        let save_as_btn = button(text("Сохранить .rfb как...").size(13))
+            .padding([8, 13])
+            .style(dock_button(current_project_path.is_none()))
+            .on_press(map_msg(ProjectModalAction::SaveRfbAs));
+        actions = actions.push(horizontal_space()).push(save_as_btn);
 
         if current_project_path.is_some() {
             let quick_btn = button(text("Сохранить (Ctrl+S)").size(13))
@@ -142,10 +175,10 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
     } else {
         actions = actions
             .push(horizontal_space())
-            .push(text("Запись проекта...").size(13).style(muted_text));
+            .push(text("Lossless-упаковка и запись проекта...").size(13).style(muted_text));
     }
 
-    let body = column![
+    let mut body = column![
         header,
         row![
             text(current_file_note).size(12).style(muted_text),
@@ -155,12 +188,19 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center),
         embed_btn,
         link_btn,
-        actions,
     ]
-    .spacing(12);
+    .spacing(11);
+
+    if embed_active {
+        body = body.push(strip_row);
+    }
+    if !is_saving {
+        body = body.push(utility_row);
+    }
+    body = body.push(actions);
 
     let card = container(body)
-        .width(Length::Fixed(495.0))
+        .width(Length::Fixed(520.0))
         .padding(Padding::from([18, 20]))
         .style(floating_pill_container);
 

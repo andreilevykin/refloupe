@@ -25,6 +25,7 @@ use crate::canvas::annotations::{
 use crate::canvas::camera::CanvasCamera;
 use crate::canvas::item::{CanvasItem, CanvasItemId};
 use crate::canvas::snap::{EqualGapIndicator, SnapGuideKind, SnapGuideLine};
+use crate::canvas::tile_cache::{OverviewTileCache, OVERVIEW_TILE_VISIBLE_THRESHOLD};
 use crate::canvas::transform::{sanitize_crop_uv, snap_angle_degrees, MIN_CROP_SPAN_UV};
 use crate::canvas::ActiveTextEdit;
 use crate::ui::theme::ACCENT_PRIMARY;
@@ -432,6 +433,7 @@ pub struct InfiniteCanvasWidget<'a, Message> {
     toolbar_drag_spawn: Option<ToolbarSpawnKind>,
     editing_text: Option<&'a ActiveTextEdit>,
     camera: &'a CanvasCamera,
+    tile_cache: &'a OverviewTileCache,
     active_crop_id: Option<CanvasItemId>,
     global_modifiers: Modifiers,
     map_msg: fn(CanvasWidgetEvent) -> Message,
@@ -473,6 +475,7 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
         editing_text: Option<&'a ActiveTextEdit>,
         draft_preview: Option<&'a DraftCanvasPreview>,
         camera: &'a CanvasCamera,
+        tile_cache: &'a OverviewTileCache,
         snap_guides: &'a [SnapGuideLine],
         gap_indicators: &'a [EqualGapIndicator],
         active_crop_id: Option<CanvasItemId>,
@@ -490,6 +493,7 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
             toolbar_drag_spawn,
             editing_text,
             camera,
+            tile_cache,
             active_crop_id,
             global_modifiers,
             map_msg,
@@ -1660,62 +1664,139 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
         // 1. Точечная сетка ориентира
         draw_subtle_dot_grid(&mut frame, bounds.size(), self.camera, is_light);
 
-        // 2. Frustum Culling видимых фотографий
+        // 2. Быстрый Frustum Culling через пространственный индекс `rstar` (`OverviewTileCache`)
         let (vis_min, vis_max) = self.camera.visible_world_bounds();
-        let mut visible_items: Vec<&CanvasItem> = self
-            .items
-            .iter()
-            .filter(|item| {
-                Some(item.id) == self.active_crop_id || item.intersects_rect(vis_min, vis_max)
-            })
-            .collect();
+        let visible_count = self
+            .tile_cache
+            .count_visible_items(self.items, vis_min, vis_max);
+
+        // 2А. ОБЗОРНЫЙ ТАЙЛОВЫЙ РЕЖИМ (`visible_count > 180`, например «Вписать» на 7 789+ фото):
+        // вместо тысяч отдельных текстур и лимитного «кружка» рисуем всего 8–16 тайлов `512×512`
+        // (Mip-подложка + точные тайлы), благодаря чему вся доска целиком плавно проявляется на 60+ FPS!
+        if visible_count > OVERVIEW_TILE_VISIBLE_THRESHOLD {
+            let plan = self
+                .tile_cache
+                .build_render_plan(vis_min, vis_max, self.camera.zoom);
+
+            // Пока самые первые обзорные тайлы ещё пекутся (0..100 мс), под незакрытыми участками
+            // показываем мгновенные цветные/серые плашки (0 байт GPU-атласа).
+            if plan.has_uncovered_regions {
+                let min_flat_side = if visible_count > MAX_FLAT_TILES_PER_FRAME {
+                    2.5
+                } else {
+                    1.0
+                };
+                let mut flat_drawn = 0usize;
+                for item in self.items {
+                    if flat_drawn >= MAX_FLAT_TILES_PER_FRAME {
+                        break;
+                    }
+                    if !item.intersects_rect(vis_min, vis_max) {
+                        continue;
+                    }
+                    let screen_rect = self.camera.world_rect_to_screen(item.position, item.size);
+                    if screen_rect.width < min_flat_side || screen_rect.height < min_flat_side {
+                        continue;
+                    }
+                    let tile = Path::rectangle(
+                        Point::new(screen_rect.x, screen_rect.y),
+                        Size::new(screen_rect.width, screen_rect.height),
+                    );
+                    frame.fill(&tile, item.placeholder_color(is_light));
+                    flat_drawn += 1;
+                }
+            }
+
+            // Слой 1: Mip-подложка с родительского уровня масштаба (убирает дыры и мигания при резком зуме)
+            for mip in &plan.mip_fallbacks {
+                let rect = self
+                    .camera
+                    .world_rect_to_screen(mip.world_origin, Vec2::splat(mip.world_size));
+                if rect.width >= 1.0 && rect.height >= 1.0 {
+                    frame.draw_image(
+                        rect,
+                        canvas::Image::new(mip.handle.clone()).filter_method(FilterMethod::Linear),
+                    );
+                }
+            }
+
+            // Слой 2: точные обзорные тайлы `512×512` текущего уровня масштаба
+            for tile in &plan.exact_tiles {
+                let rect = self
+                    .camera
+                    .world_rect_to_screen(tile.world_origin, Vec2::splat(tile.world_size));
+                if rect.width >= 1.0 && rect.height >= 1.0 {
+                    frame.draw_image(
+                        rect,
+                        canvas::Image::new(tile.handle.clone()).filter_method(FilterMethod::Linear),
+                    );
+                }
+            }
+
+            // Если поверх обзора активна обрезка конкретной карточки — рисуем её индивидуально
+            if let Some(crop_id) = self.active_crop_id {
+                if let Some(item) = self.items.iter().find(|it| it.id == crop_id) {
+                    let uncropped_origin = item.uncropped_world_origin();
+                    let full_rect = self
+                        .camera
+                        .world_rect_to_screen(uncropped_origin, item.uncropped_size);
+                    if full_rect.width >= 2.0 && full_rect.height >= 2.0 {
+                        let ref_handle = item.uncropped_reference_handle();
+                        frame.draw_image(
+                            full_rect,
+                            canvas::Image::new(ref_handle.clone())
+                                .filter_method(FilterMethod::Linear),
+                        );
+                    }
+                }
+            }
+
+            return vec![frame.into_geometry()];
+        }
+
+        // 2Б. РАБОЧИЙ РЕЖИМ ВБЛИЗИ (`visible_count <= 180`): индивидуальные чёткие текстуры `64 -> 256 -> 1024 -> 1:1`
+        let visible_indices = self
+            .tile_cache
+            .query_indices_in_rect(self.items, vis_min, vis_max);
+        let mut visible_items: Vec<&CanvasItem> = Vec::with_capacity(visible_indices.len() + 1);
+        let mut has_active_crop = false;
+        for idx in visible_indices {
+            let item = &self.items[idx];
+            if Some(item.id) == self.active_crop_id {
+                has_active_crop = true;
+            }
+            visible_items.push(item);
+        }
+        if !has_active_crop {
+            if let Some(crop_id) = self.active_crop_id {
+                if let Some(item) = self.items.iter().find(|it| it.id == crop_id) {
+                    visible_items.push(item);
+                }
+            }
+        }
         if visible_items.windows(2).any(|w| w[0].z_index > w[1].z_index) {
             visible_items.sort_by_key(|item| item.z_index);
         }
 
-        // 3. Бюджет GPU-текстур за кадр (защита атласа DirectX 12 / wgpu при «Вписать» на 1 000–10 000+ фото):
-        // если на экране видно > 240 карточек, текстуры получают самые крупные и ближние к центру (и выделенные),
-        // а мелкие (< 12 px) и периферийные рисуются мгновенными плашками среднего тона фото без расхода VRAM.
-        let vp_center_scr = Vec2::new(bounds.width * 0.5, bounds.height * 0.5);
+        // Запасной предохранитель на число текстур за кадр (на случай сверхплотного стека)
         let textured_ids: Option<HashSet<CanvasItemId>> =
             if visible_items.len() > MAX_GPU_TEXTURES_PER_FRAME {
-                let mut ranked: Vec<(CanvasItemId, bool, f32)> =
-                    Vec::with_capacity(visible_items.len());
-                for item in &visible_items {
-                    if item.lod.is_placeholder && item.thumb_256.is_none() {
-                        continue;
-                    }
-                    let rect = self.camera.world_rect_to_screen(item.position, item.size);
-                    let max_side = rect.width.max(rect.height);
-                    if max_side < MIN_TEXTURE_SCREEN_SIDE_PX {
-                        continue;
-                    }
-                    let center = Vec2::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-                    let dist_sq = (center - vp_center_scr).length_squared();
-                    // Приоритет: крупные карточки ближе к центру экрана
-                    let score = (max_side * max_side) / (1.0 + dist_sq * 0.00025);
-                    let pinned =
-                        Some(item.id) == self.active_crop_id || self.selected.contains(&item.id);
-                    ranked.push((item.id, pinned, score));
-                }
-                if ranked.len() > MAX_GPU_TEXTURES_PER_FRAME {
-                    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.total_cmp(&a.2)));
-                    ranked.truncate(MAX_GPU_TEXTURES_PER_FRAME);
-                }
-                Some(ranked.into_iter().map(|(id, _, _)| id).collect())
+                Some(
+                    visible_items
+                        .iter()
+                        .take(MAX_GPU_TEXTURES_PER_FRAME)
+                        .map(|it| it.id)
+                        .collect(),
+                )
             } else {
                 None
             };
 
         let draw_card_backdrops = visible_items.len() <= MAX_GPU_TEXTURES_PER_FRAME;
-        let min_flat_side = if visible_items.len() > MAX_FLAT_TILES_PER_FRAME {
-            2.5
-        } else {
-            1.0
-        };
+        let min_flat_side = 1.0f32;
         let mut flat_drawn = 0usize;
 
-        // 4. Отрисовка фотографий по 5-ступенчатой лестнице PureRef (весь векторный HUD вынесен во второй слой Stack!)
+        // 3. Отрисовка индивидуальных карточек по 5-ступенчатой лестнице PureRef
         for item in &visible_items {
             if Some(item.id) == self.active_crop_id {
                 let uncropped_origin = item.uncropped_world_origin();

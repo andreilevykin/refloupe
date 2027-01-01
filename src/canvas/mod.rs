@@ -8,6 +8,7 @@ pub mod importer;
 pub mod item;
 pub mod layout;
 pub mod snap;
+pub mod tile_cache;
 pub mod transform;
 pub mod widget;
 
@@ -39,6 +40,7 @@ use crate::canvas::layout::{
     DEFAULT_LAYOUT_GAP,
 };
 use crate::canvas::snap::{EqualGapIndicator, MagneticSnapIndex, SnapGuideLine};
+use crate::canvas::tile_cache::{OverviewTileCache, TileBakeJob, TileBakeResult};
 use crate::canvas::widget::{CanvasWidgetEvent, DraftCanvasPreview, InfiniteCanvasWidget};
 use crate::io::dedup::{compute_blake3, compute_dct_phash, DedupMode, DedupRegistry};
 use crate::io::project_rfb::{LoadedProjectScene, ProjectStorageMode};
@@ -142,6 +144,8 @@ pub struct CanvasWorkspace {
     pub saved_revision: u64,
     pub max_preview_textures: usize,
     pub max_full_res_textures: usize,
+    /// Кэш обзорных тайлов `512×512` + пространственный индекс `rstar` для сцен на тысячи фото.
+    pub tile_cache: OverviewTileCache,
 
     // Магнитное выравнивание и неразрушающий Crop
     pub magnetic_snap_enabled: bool,
@@ -196,6 +200,7 @@ impl CanvasWorkspace {
             saved_revision: 0,
             max_preview_textures: MAX_ACTIVE_PREVIEW_TEXTURES,
             max_full_res_textures: MAX_ACTIVE_FULL_RES_TEXTURES,
+            tile_cache: OverviewTileCache::new(),
             magnetic_snap_enabled: true,
             active_snap_guides: Vec::new(),
             active_gap_indicators: Vec::new(),
@@ -214,6 +219,45 @@ impl CanvasWorkspace {
     pub fn mark_edited(&mut self) {
         self.edit_revision = self.edit_revision.wrapping_add(1);
         self.is_dirty = self.edit_revision != self.saved_revision;
+        self.tile_cache.invalidate_all_layout();
+    }
+
+    /// Точечно помечает устаревшими только те обзорные тайлы, в которые попала карточка `item_id`
+    /// после завершения её фонового декодирования `64 px` / `256 px` (без пересборки всей доски и R-дерева).
+    pub fn notify_item_lod_updated(&mut self, item_id: CanvasItemId) {
+        if let Some(item) = self.items.iter().find(|it| it.id == item_id) {
+            let (min, max) = item.aabb();
+            self.tile_cache.invalidate_world_rect(min, max, false);
+        }
+    }
+
+    /// Планирует фоновое запекание до `max_jobs` видимых обзорных тайлов `512×512` от центра экрана наружу.
+    pub fn plan_overview_tile_bakes(
+        &mut self,
+        is_light_theme: bool,
+        max_jobs: usize,
+    ) -> Vec<TileBakeJob> {
+        let (vis_min, vis_max) = self.camera.visible_world_bounds();
+        self.tile_cache.plan_bake_jobs(
+            &self.items,
+            vis_min,
+            vis_max,
+            self.camera.zoom,
+            is_light_theme,
+            max_jobs,
+        )
+    }
+
+    /// Принимает готовый обзорный тайл `512×512` из фонового потока.
+    pub fn apply_baked_overview_tile(&mut self, result: TileBakeResult) {
+        self.tile_cache.apply_baked_tile(result);
+    }
+
+    /// Есть ли в текущей видимой области отсутствующие или устаревшие обзорные тайлы.
+    pub fn has_pending_overview_tiles(&self) -> bool {
+        let (vis_min, vis_max) = self.camera.visible_world_bounds();
+        self.tile_cache
+            .has_pending_visible_tiles(&self.items, vis_min, vis_max, self.camera.zoom)
     }
 
     pub fn mark_revision_saved(&mut self, saved_rev: u64) -> bool {
@@ -294,6 +338,8 @@ impl CanvasWorkspace {
 
         self.items = scene.items;
         self.annotations = scene.annotations;
+        self.tile_cache.clear_all();
+        self.tile_cache.ensure_spatial_index(&self.items);
         self.camera.clear_focus_memory();
         self.camera.offset = scene.camera_offset;
         self.camera.zoom = scene.camera_zoom;
@@ -403,6 +449,9 @@ impl CanvasWorkspace {
     }
 
     pub fn clear_active_drag_guides(&mut self) {
+        if !self.drag_initial_positions.is_empty() {
+            self.tile_cache.invalidate_all_layout();
+        }
         self.active_snap_guides.clear();
         self.active_gap_indicators.clear();
         self.drag_snap_index = None;
@@ -1687,6 +1736,14 @@ impl CanvasWorkspace {
                     item.derived_cache.preview_entry = None;
                 }
             }
+
+            if item.micro_only_lod
+                && !item.lod.is_placeholder
+                && (!visible || (!is_crop_target && screen_max <= 58.0))
+            {
+                item.thumb_256 = None;
+                item.thumb_256_loading = false;
+            }
         }
 
         let mut active_prev_indices: Vec<(usize, f32)> = self
@@ -1717,7 +1774,58 @@ impl CanvasWorkspace {
         }
     }
 
-    /// Управляет многоступенчатым бюджетом VRAM (`InitialLod 64/256 px`, `Preview1024` и `FullRes 1:1`):
+    /// Выделяет пачку до `max_batch` ленивых серых заглушек для сверхбыстрого параллельного прохода `<= 64 px`
+    /// (сначала видимые на экране от центра наружу, затем ближайшие внеэкранные — так постепенно проявляются ВСЕ карточки доски).
+    pub fn claim_micro64_batch(&mut self, max_batch: usize) -> Vec<LodUpgradeRequest> {
+        if max_batch == 0 || self.items.is_empty() {
+            return Vec::new();
+        }
+        let (vis_min, vis_max) = self.camera.visible_world_bounds();
+        let vp_center = (vis_min + vis_max) * 0.5;
+
+        let mut visible_ph: Vec<(usize, f32)> = Vec::new();
+        let mut offscreen_ph: Vec<(usize, f32)> = Vec::new();
+
+        for (idx, item) in self.items.iter().enumerate() {
+            if !item.needs_initial_lod() {
+                continue;
+            }
+            let dist_sq = (item.center() - vp_center).length_squared();
+            if item.intersects_rect(vis_min, vis_max) {
+                visible_ph.push((idx, dist_sq));
+            } else {
+                offscreen_ph.push((idx, dist_sq));
+            }
+        }
+
+        visible_ph.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if visible_ph.len() < max_batch {
+            offscreen_ph.sort_by(|a, b| a.1.total_cmp(&b.1));
+        }
+
+        let mut batch = Vec::with_capacity(max_batch);
+        for (idx, _) in visible_ph.into_iter().chain(offscreen_ph.into_iter()) {
+            if batch.len() >= max_batch {
+                break;
+            }
+            let item = &mut self.items[idx];
+            item.thumb_256_loading = true;
+            batch.push(LodUpgradeRequest {
+                item_id: item.id,
+                source: item.source.clone(),
+                target: LodUpgradeTarget::InitialMicro64,
+                rotation_deg: item.rotation_deg,
+                flip_x: item.flip_x,
+                flip_y: item.flip_y,
+                crop_uv: item.crop_uv,
+                transform_key: item.transform_key(),
+            });
+        }
+
+        batch
+    }
+
+    /// Управляет многоступенчатым бюджетом VRAM (`InitialLod`, `Thumb256`, `Preview1024` и `FullRes 1:1`):
     /// выгружает невидимые текстуры и возвращает не более `max_new_requests` приоритетных задач догрузки.
     pub fn reconcile_lod_budget(&mut self) -> Vec<LodUpgradeRequest> {
         self.reconcile_lod_budget_limited(16)
@@ -1727,6 +1835,24 @@ impl CanvasWorkspace {
         &mut self,
         max_new_requests: usize,
     ) -> Vec<LodUpgradeRequest> {
+        self.reconcile_lod_budget_inner(max_new_requests, true)
+    }
+
+    /// Версия планировщика для рабочего цикла `app.rs`: обслуживает только чёткие ступени
+    /// (`Thumb256` / `Preview1024` / `FullRes 1:1`), не дублируя `InitialLod`, которым занимается
+    /// сверхбыстрая параллельная пачка `claim_micro64_batch`.
+    pub fn reconcile_closeup_lod_budget_limited(
+        &mut self,
+        max_new_requests: usize,
+    ) -> Vec<LodUpgradeRequest> {
+        self.reconcile_lod_budget_inner(max_new_requests, false)
+    }
+
+    fn reconcile_lod_budget_inner(
+        &mut self,
+        max_new_requests: usize,
+        include_initial_placeholders: bool,
+    ) -> Vec<LodUpgradeRequest> {
         self.evict_out_of_view_lod();
         if max_new_requests == 0 {
             return Vec::new();
@@ -1735,9 +1861,17 @@ impl CanvasWorkspace {
         let (vis_min, vis_max) = self.camera.visible_world_bounds();
         let vp_center = (vis_min + vis_max) * 0.5;
         let zoom = self.camera.zoom;
+        let max_thumb256 = (self.max_preview_textures.max(32) * 2).min(240);
         let max_prev = self.max_preview_textures.max(16);
         let max_full = self.max_full_res_textures.max(4);
 
+        let mut active_thumb256_count = self
+            .items
+            .iter()
+            .filter(|it| {
+                it.micro_only_lod && !it.lod.is_placeholder && (it.thumb_256.is_some() || it.thumb_256_loading)
+            })
+            .count();
         let mut active_prev_count = self
             .items
             .iter()
@@ -1766,8 +1900,10 @@ impl CanvasWorkspace {
             }
 
             if item.needs_initial_lod() {
-                let dist_sq = (item.center() - vp_center).length_squared();
-                visible_placeholders.push((idx, dist_sq));
+                if include_initial_placeholders {
+                    let dist_sq = (item.center() - vp_center).length_squared();
+                    visible_placeholders.push((idx, dist_sq));
+                }
                 continue;
             }
 
@@ -1787,7 +1923,10 @@ impl CanvasWorkspace {
 
             let (_, upgrade_opt) = item.select_best_handle(zoom);
             if let Some(target) = upgrade_opt {
-                if target != LodUpgradeTarget::InitialLod {
+                if !matches!(
+                    target,
+                    LodUpgradeTarget::InitialLod | LodUpgradeTarget::InitialMicro64
+                ) {
                     upgrade_candidates.push((idx, screen_area, target));
                 }
             }
@@ -1821,7 +1960,25 @@ impl CanvasWorkspace {
                 break;
             }
             match target {
-                LodUpgradeTarget::InitialLod => {}
+                LodUpgradeTarget::InitialLod | LodUpgradeTarget::InitialMicro64 => {}
+                LodUpgradeTarget::Thumb256 => {
+                    if active_thumb256_count >= max_thumb256 {
+                        continue;
+                    }
+                    let item = &mut self.items[idx];
+                    item.thumb_256_loading = true;
+                    active_thumb256_count += 1;
+                    requests.push(LodUpgradeRequest {
+                        item_id: item.id,
+                        source: item.source.clone(),
+                        target,
+                        rotation_deg: item.rotation_deg,
+                        flip_x: item.flip_x,
+                        flip_y: item.flip_y,
+                        crop_uv: item.crop_uv,
+                        transform_key: item.transform_key(),
+                    });
+                }
                 LodUpgradeTarget::FullRes => {
                     if active_full_count >= max_full {
                         continue;
@@ -1863,7 +2020,7 @@ impl CanvasWorkspace {
 
         // 2. Если всё видимое уже загружено — мягко догреваем до 2 ближайших внеэкранных заглушек,
         //    чтобы к моменту прокрутки они уже имели 64 px + средний тон.
-        if requests.is_empty() {
+        if include_initial_placeholders && requests.is_empty() {
             let bg_cap = max_new_requests.min(2);
             let mut offscreen_placeholders: Vec<(usize, f32)> = self
                 .items
@@ -2448,6 +2605,7 @@ impl CanvasWorkspace {
             self.editing_text.as_ref(),
             self.active_draft_preview.as_ref(),
             &self.camera,
+            &self.tile_cache,
             &self.active_snap_guides,
             &self.active_gap_indicators,
             self.active_crop_id,
@@ -2804,5 +2962,56 @@ mod step3_order_tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].item_id, 2);
         assert_eq!(batch[0].target, LodUpgradeTarget::InitialLod);
+    }
+
+    #[test]
+    fn test_micro64_batch_and_closeup_thumb256_upgrade_and_eviction() {
+        let mut ws = CanvasWorkspace::new();
+        ws.camera.sync_viewport_size(Vec2::new(1000.0, 800.0));
+        ws.camera.offset = Vec2::ZERO;
+        ws.camera.zoom = 0.05;
+
+        let ph_lod = Arc::new(crate::io::formats::build_placeholder_lod());
+        ws.items.push(CanvasItem::new(
+            1,
+            MediaSource::DiskFile(PathBuf::from("big_ref.jpg")),
+            Vec2::new(400.0, 300.0),
+            Vec2::new(200.0, 200.0),
+            (2048, 2048),
+            900_000,
+            1,
+            ph_lod,
+        ));
+
+        // 1. Быстрый проход забирает заглушку как InitialMicro64
+        let micro_batch = ws.claim_micro64_batch(24);
+        assert_eq!(micro_batch.len(), 1);
+        assert_eq!(micro_batch[0].target, LodUpgradeTarget::InitialMicro64);
+
+        // Имитируем завершение Micro64-прохода
+        let bmp64 = crate::io::formats::RgbaBitmap {
+            width: 64,
+            height: 64,
+            rgba: [180u8, 140, 120, 255].repeat(64 * 64),
+        };
+        ws.items[0].lod = Arc::new(crate::io::formats::build_lod_pyramid(&bmp64));
+        ws.items[0].micro_only_lod = true;
+        ws.items[0].thumb_256_loading = false;
+
+        // 2. На обзоре (screen_max = 200 * 0.05 = 10 px <= 68 px) Thumb256 НЕ запрашивается
+        assert!(ws.reconcile_closeup_lod_budget_limited(6).is_empty());
+
+        // 3. Приближаем (screen_max = 200 * 0.8 = 160 px -> ступень 256 px): запрашивается Thumb256!
+        ws.camera.zoom = 0.8;
+        let up = ws.reconcile_closeup_lod_budget_limited(6);
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].target, LodUpgradeTarget::Thumb256);
+
+        // Имитируем загрузку 256px и обратное отдаление -> динамический thumb_256 выгружается
+        ws.items[0].thumb_256 = Some(ws.items[0].lod.thumb_256.clone());
+        ws.items[0].thumb_256_loading = false;
+        ws.camera.zoom = 0.1;
+        ws.evict_out_of_view_lod();
+        assert!(ws.items[0].thumb_256.is_none());
     }
 }

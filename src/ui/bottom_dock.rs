@@ -108,7 +108,7 @@ pub fn view_bottom_dock<'a, Message: Clone + 'a>(
                     .padding([6, 9])
                     .style(dock_button(viewer_hand_pan))
                     .on_press(map_msg(DockAction::ToggleHandPan)),
-                    "Режим «Рука» (H / Пробел+ЛКМ)",
+                    "Режим «Рука» (H)",
                     tooltip::Position::Top,
                 );
 
@@ -140,7 +140,7 @@ pub fn view_bottom_dock<'a, Message: Clone + 'a>(
                 let slide_tip = if slideshow_active {
                     "Остановить слайд-шоу (Пробел / Esc)"
                 } else {
-                    "Запустить слайд-шоу"
+                    "Запустить слайд-шоу (Пробел)"
                 };
                 let slide_btn = hotkey_tooltip(
                     button(icon_with_text(
@@ -201,7 +201,7 @@ pub fn view_bottom_dock<'a, Message: Clone + 'a>(
                 .padding([6, 9])
                 .style(dock_button(canvas_status.hand_pan_active))
                 .on_press(map_msg(DockAction::ToggleHandPan)),
-                "Режим «Рука» (H / Пробел+ЛКМ)",
+                "Режим «Рука» (Пробел / H — переключить, Пробел+ЛКМ — временно)",
                 tooltip::Position::Top,
             );
 

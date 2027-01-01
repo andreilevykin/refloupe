@@ -66,6 +66,7 @@ pub enum ContextMenuAction {
     BringToFront,
     SendToBack,
     OpenMetadataDrawer,
+    ExtractSelectedOriginals,
     DeleteSelected,
     // Пометка / стикер
     EditAnnotationText(AnnotationId),
@@ -404,6 +405,17 @@ pub fn view_context_menu<'a, Message: Clone + 'a>(
                     false,
                     map_msg(ContextMenuAction::OpenMetadataDrawer),
                 ))
+                .push(menu_icon_btn(
+                    UiIcon::Folder,
+                    if *selected_photos > 1 {
+                        "Извлечь оригиналы в папку..."
+                    } else {
+                        "Извлечь оригинал в папку..."
+                    },
+                    is_light,
+                    false,
+                    map_msg(ContextMenuAction::ExtractSelectedOriginals),
+                ))
                 .push(horizontal_divider())
                 .push(menu_icon_btn(
                     UiIcon::Trash,
@@ -572,9 +584,9 @@ pub fn view_context_menu<'a, Message: Clone + 'a>(
                             UiIcon::Play
                         },
                         if *slideshow_active {
-                            "Остановить слайд-шоу"
+                            "Остановить слайд-шоу (Пробел)"
                         } else {
-                            "Запустить слайд-шоу"
+                            "Запустить слайд-шоу (Пробел)"
                         },
                         is_light,
                         *slideshow_active,

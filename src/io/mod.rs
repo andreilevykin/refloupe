@@ -3,6 +3,7 @@ pub mod atomic_write;
 pub mod converter;
 pub mod dedup;
 pub mod formats;
+pub mod lossless_pack;
 pub mod metadata;
 pub mod project_rfb;
 pub mod pur_format;

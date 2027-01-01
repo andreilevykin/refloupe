@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ===================================================
-echo   Building RefLoupe v1.2.2 (Windows x64 Release)
+echo   Building RefLoupe v1.3.0 (Windows x64 Release)
 echo ===================================================
 
 if exist "%USERPROFILE%\.cargo\bin\cargo.exe" (

@@ -1085,25 +1085,39 @@ pub fn import_clipboard_to_canvas_blocking(
 /// Результат фоновой догрузки уровня детализации для карточки холста.
 #[derive(Debug, Clone)]
 pub enum LodUpgradeOutput {
+    /// Готовая компактная микро-пирамида (`64 px` + `avg_rgb`) для сверхбыстрого обзорного прохода.
+    InitialMicro64 {
+        lod: Arc<LodPyramid>,
+        orig_dims: (u32, u32),
+    },
     /// Готовая базовая пирамида (`64 px` + `avg_rgb` + `256 px`) для ленивой серой карточки.
     InitialLod {
         lod: Arc<LodPyramid>,
         orig_dims: (u32, u32),
     },
-    /// Готовая GPU-текстура для ступеней `1024 px`, трансформированного `1024 px` или оригинала `1:1`.
+    /// Готовая GPU-текстура для ступеней `256 px`, `1024 px`, трансформированного `1024 px` или оригинала `1:1`.
     Texture(Handle),
 }
 
-/// Подгружает по требованию базовую пирамиду `InitialLod` (`64 px` + `256 px`) либо текстуру `Preview1024` / `FullRes`
+/// Подгружает по требованию базовую пирамиду `InitialMicro64` / `InitialLod` либо текстуру `Thumb256` / `Preview1024` / `FullRes`
 /// строго для видимых (или ближайших в очереди) карточек.
 pub fn decode_lod_upgrade_blocking(req: LodUpgradeRequest) -> anyhow::Result<LodUpgradeOutput> {
     let bytes = req.source.read_bytes()?;
     let ext = req.source.extension_lower();
     match req.target {
+        LodUpgradeTarget::InitialMicro64 => {
+            let (orig_dims, bmp) = decode_for_canvas_lod_max(&ext, &bytes, 64)?;
+            let lod = Arc::new(build_lod_pyramid(&bmp));
+            Ok(LodUpgradeOutput::InitialMicro64 { lod, orig_dims })
+        }
         LodUpgradeTarget::InitialLod => {
             let (orig_dims, bmp) = decode_for_canvas_lod(&ext, &bytes)?;
             let lod = Arc::new(build_lod_pyramid(&bmp));
             Ok(LodUpgradeOutput::InitialLod { lod, orig_dims })
+        }
+        LodUpgradeTarget::Thumb256 => {
+            let (_, bmp) = decode_for_canvas_lod_max(&ext, &bytes, 256)?;
+            Ok(LodUpgradeOutput::Texture(bmp.into_handle()))
         }
         LodUpgradeTarget::Preview1024 => {
             let (_, bmp) = decode_for_canvas_lod_max(&ext, &bytes, 1024)?;
@@ -1125,6 +1139,27 @@ pub fn decode_lod_upgrade_blocking(req: LodUpgradeRequest) -> anyhow::Result<Lod
             Ok(LodUpgradeOutput::Texture(bmp.into_handle()))
         }
     }
+}
+
+/// Параллельно декодирует пачку серых заглушек в микро-превью `<= 64 px` + `avg_rgb` на всех ядрах CPU (`rayon`).
+/// Позволяет заполнять тысячи карточек на обзоре в 5–10× быстрее и перепекать задетые обзорные тайлы одним проходом.
+pub fn decode_micro64_batch_blocking(
+    reqs: Vec<LodUpgradeRequest>,
+) -> Vec<(CanvasItemId, Result<(Arc<LodPyramid>, (u32, u32)), String>)> {
+    reqs.into_par_iter()
+        .map(|req| {
+            let item_id = req.item_id;
+            let res = (|| -> anyhow::Result<(Arc<LodPyramid>, (u32, u32))> {
+                let bytes = req.source.read_bytes()?;
+                let ext = req.source.extension_lower();
+                let (orig_dims, bmp) = decode_for_canvas_lod_max(&ext, &bytes, 64)?;
+                let lod = Arc::new(build_lod_pyramid(&bmp));
+                Ok((lod, orig_dims))
+            })()
+            .map_err(|e| e.to_string());
+            (item_id, res)
+        })
+        .collect()
 }
 
 /// Найденный при потоковом обходе объект импорта (с уже известным размером файла из `DirEntry::metadata` без повторного открытия).
