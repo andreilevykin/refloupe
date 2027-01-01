@@ -249,18 +249,23 @@ pub fn decode_for_canvas_lod_max(
     let full_bmp = decode_static_image(ext_lower, bytes)?;
     let orig_dims = (full_bmp.width, full_bmp.height);
     if orig_dims.0.max(orig_dims.1) > cap {
-        if let Some(src_img) = RgbaImage::from_raw(full_bmp.width, full_bmp.height, full_bmp.rgba) {
-            let (tw, th) = fit_within_box(orig_dims.0, orig_dims.1, cap);
-            let scaled = image::imageops::resize(&src_img, tw, th, FilterType::Triangle).into_raw();
-            return Ok((
-                orig_dims,
-                RgbaBitmap {
-                    width: tw,
-                    height: th,
-                    rgba: scaled,
-                },
-            ));
-        }
+        let RgbaBitmap { width, height, rgba } = full_bmp;
+        return match RgbaImage::from_raw(width, height, rgba) {
+            Some(src_img) => {
+                let (tw, th) = fit_within_box(orig_dims.0, orig_dims.1, cap);
+                let scaled =
+                    image::imageops::resize(&src_img, tw, th, FilterType::Triangle).into_raw();
+                Ok((
+                    orig_dims,
+                    RgbaBitmap {
+                        width: tw,
+                        height: th,
+                        rgba: scaled,
+                    },
+                ))
+            }
+            None => anyhow::bail!("Некорректный размер RGBA-буфера изображения"),
+        };
     }
     Ok((orig_dims, full_bmp))
 }
