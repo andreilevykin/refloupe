@@ -1536,8 +1536,9 @@ fn detect_pureref_v2_header(raw: &[u8]) -> bool {
 }
 
 /// Проверяет, является ли первый извлечённый кадр служебным квадратным коллажем-миниатюрой PureRef (`<= 512×512` в начале файла).
+/// В PureRef 1.x/2.x заголовочная иконка `256×256` (PNG `QImage` или плотный JPEG 4:4:4) может весить до 250–350 КБ.
 fn is_probable_header_collage_blob(blob: &CarvedPurBlob) -> bool {
-    if blob.byte_range.0 >= 16_384 || blob.data.len() > 96 * 1024 {
+    if blob.byte_range.0 >= 16_384 || blob.data.len() > 512 * 1024 {
         return false;
     }
 
@@ -1554,13 +1555,10 @@ fn is_probable_header_collage_blob(blob: &CarvedPurBlob) -> bool {
             .and_then(|r| r.into_dimensions().ok())
     };
 
-    if let Some((w, h)) = dims {
-        if w == h && (16..=512).contains(&w) {
-            return true;
-        }
+    match dims {
+        Some((w, h)) => w == h && (16..=512).contains(&w),
+        None => blob.byte_range.0 < 4096 && blob.data.len() < 48 * 1024,
     }
-
-    blob.byte_range.0 < 4096 && blob.data.len() < 48 * 1024
 }
 
 /// Извлекает встроенные изображения (`PNG`, `JPEG`, `WebP`, `GIF`, ...) без диапазонов (совместимая обёртка для потокового импорта).
