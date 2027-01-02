@@ -496,7 +496,7 @@ impl CanvasWorkspace {
             ann.z_index = self.next_z;
             self.next_z += 1;
             match &mut ann.kind {
-                AnnotationKind::Arrow { start, end } => {
+                AnnotationKind::SmartArrow { start, end } => {
                     remap_endpoint(start);
                     remap_endpoint(end);
                 }
@@ -3769,8 +3769,6 @@ mod step3_order_tests {
         let arrow = AnnotationItem::new_arrow(
             1,
             3,
-            AnnotationColor::Amber,
-            StrokeThickness::Medium,
             ArrowEndpoint::Attached {
                 target: AttachTarget::Image(1),
                 fallback: Vec2::new(75.0, 75.0),
@@ -3779,6 +3777,8 @@ mod step3_order_tests {
                 target: AttachTarget::Image(2),
                 fallback: Vec2::new(275.0, 75.0),
             },
+            AnnotationColor::Amber,
+            StrokeThickness::Medium,
         );
 
         let incoming = LoadedProjectScene {
@@ -3813,7 +3813,7 @@ mod step3_order_tests {
 
         // Стрелка перепривязалась к новым ID (2 -> 3), а не к старой карточке 1!
         match &ws.annotations[0].kind {
-            AnnotationKind::Arrow { start, end } => {
+            AnnotationKind::SmartArrow { start, end } => {
                 assert!(matches!(
                     start,
                     ArrowEndpoint::Attached {

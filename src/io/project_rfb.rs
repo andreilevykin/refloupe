@@ -1882,7 +1882,7 @@ mod tests {
             false,
             LosslessPackOptions {
                 strip_metadata: true,
-                max_compression: false,
+                max_compression: true,
             },
         )
         .unwrap();

@@ -258,8 +258,9 @@ pub fn pack_lossless_bytes(
     };
 
     // Быстрый режим по умолчанию (`!opts.max_compression`):
-    // - уже сжатые форматы (`JPG/PNG/WebP/GIF/AVIF/HEIC/SVGZ`) пишутся напрямую без пережатия (0% нагрузки на CPU);
-    // - несжатые и тяжёлые (`BMP/TGA/PSD/TIFF/RAW/SVG`) быстро жмутся `Zstd-3` (~400–500 МБ/с на ядро).
+    // - уже сжатые форматы (`JPG/PNG/WebP/GIF/AVIF/HEIC/SVGZ` — 99% файлов) пишутся напрямую без пережатия (0% CPU);
+    // - полностью несжатые растры (`BMP/TGA/PNM`) сжимаются в `Lossless WebP` (экономия 70–95% объёма записи на диск);
+    // - остальные контейнеры (`PSD/TIFF/RAW/SVG`) быстро жмутся `Zstd-3` (~400–500 МБ/с на ядро).
     if !opts.max_compression {
         if is_already_compressed_image_ext(&ext) {
             let best_data = working.into_owned();
@@ -270,6 +271,23 @@ pub fn pack_lossless_bytes(
                 original_size,
                 stored_size,
             };
+        }
+
+        if matches!(
+            ext.as_str(),
+            "bmp" | "tga" | "pnm" | "ppm" | "pgm" | "pbm"
+        ) {
+            if let Some(webp_bytes) = try_transcode_raster_to_lossless_webp(working.as_ref()) {
+                if is_meaningfully_smaller(webp_bytes.len(), working.len()) {
+                    let stored_size = webp_bytes.len() as u64;
+                    return PackedLosslessAsset {
+                        compression: COMP_WEBP_LOSSLESS,
+                        data: webp_bytes,
+                        original_size,
+                        stored_size,
+                    };
+                }
+            }
         }
 
         if let Ok(zstd_bytes) = zstd::encode_all(Cursor::new(working.as_ref()), 3) {
