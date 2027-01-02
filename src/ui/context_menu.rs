@@ -24,6 +24,9 @@ pub enum ContextMenuTarget {
         selected_photos: usize,
         has_transforms: bool,
         crop_active: bool,
+        can_group: bool,
+        can_ungroup: bool,
+        in_entered_group: bool,
     },
     CanvasAnnotation {
         ann_id: AnnotationId,
@@ -62,6 +65,9 @@ pub enum ContextMenuAction {
     FlipHorizontal,
     FlipVertical,
     ResetTransforms,
+    GroupSelected,
+    UngroupSelected,
+    ExitGroup,
     Arrange(ArrangePreset),
     BringToFront,
     SendToBack,
@@ -210,6 +216,13 @@ fn arrange_compact_block<'a, Message: Clone + 'a>(
     .spacing(4);
 
     let row2 = row![
+        button(text("Кучками").size(11))
+            .width(Length::Fill)
+            .padding([5, 6])
+            .style(dock_button(false))
+            .on_press(map_msg(ContextMenuAction::Arrange(
+                ArrangePreset::GroupedBySource
+            ))),
         button(text("Высота =").size(11))
             .width(Length::Fill)
             .padding([5, 6])
@@ -243,9 +256,21 @@ fn estimate_menu_height(target: &ContextMenuTarget, is_fullscreen: bool) -> f32 
         ContextMenuTarget::CanvasImage {
             selected_photos,
             has_transforms,
+            can_group,
+            can_ungroup,
+            in_entered_group,
             ..
         } => {
             let mut h = 290.0;
+            if *can_group {
+                h += 30.0;
+            }
+            if *can_ungroup {
+                h += 30.0;
+            }
+            if *in_entered_group {
+                h += 30.0;
+            }
             if *selected_photos >= 2 {
                 h += 88.0;
             }
@@ -295,6 +320,9 @@ pub fn view_context_menu<'a, Message: Clone + 'a>(
             selected_photos,
             has_transforms,
             crop_active,
+            can_group,
+            can_ungroup,
+            in_entered_group,
         } => {
             items_col = items_col
                 .push(menu_icon_btn(
@@ -305,6 +333,28 @@ pub fn view_context_menu<'a, Message: Clone + 'a>(
                     map_msg(ContextMenuAction::OpenImageInViewer(*item_id)),
                 ))
                 .push(horizontal_divider());
+
+            if *can_group || *can_ungroup || *in_entered_group {
+                if *can_group {
+                    items_col = items_col.push(menu_text_btn(
+                        "Сгруппировать (Ctrl+G)",
+                        map_msg(ContextMenuAction::GroupSelected),
+                    ));
+                }
+                if *can_ungroup {
+                    items_col = items_col.push(menu_text_btn(
+                        "Разгруппировать (Ctrl+Shift+G)",
+                        map_msg(ContextMenuAction::UngroupSelected),
+                    ));
+                }
+                if *in_entered_group {
+                    items_col = items_col.push(menu_text_btn(
+                        "Выйти из группы (Esc)",
+                        map_msg(ContextMenuAction::ExitGroup),
+                    ));
+                }
+                items_col = items_col.push(horizontal_divider());
+            }
 
             if *selected_photos == 1 {
                 items_col = items_col.push(menu_icon_btn(

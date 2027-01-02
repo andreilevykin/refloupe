@@ -13,6 +13,8 @@ use crate::io::formats::{LodPyramid, RgbaBitmap};
 use crate::io::source::MediaSource;
 
 pub type CanvasItemId = u64;
+/// Идентификатор пользовательской группы карточек на холсте (логика Draw.io).
+pub type CanvasGroupId = u64;
 
 /// Уровень детализации текстуры, запрашиваемый асинхронно по бюджету VRAM для видимых карточек.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,8 @@ pub struct CanvasItem {
     pub file_size_bytes: u64,
     /// Порядок наложения слоёв (больше = выше остальных).
     pub z_index: i64,
+    /// Необязательный идентификатор пользовательской группы (`Some(gid)` — карточка входит в группу и ведёт себя как 1 объект при клике).
+    pub group_id: Option<CanvasGroupId>,
     /// Угол поворота по часовой стрелке в градусах `[0.0, 360.0)`.
     pub rotation_deg: f32,
     pub flip_x: bool,
@@ -100,6 +104,7 @@ impl CanvasItem {
             original_dims,
             file_size_bytes,
             z_index,
+            group_id: None,
             rotation_deg: 0.0,
             flip_x: false,
             flip_y: false,

@@ -20,8 +20,8 @@ use iced::{
 use crate::canvas::annotations::{AnnotationTool, ShapeKind};
 use crate::canvas::export::{
     collect_batch_jobs_from_canvas, collect_batch_jobs_from_viewer, compute_export_plan,
-    copy_stitched_to_clipboard_blocking, export_scene_to_file_blocking, ExportFormat,
-    ExportOptions, ExportScope,
+    copy_stitched_to_clipboard_with_progress_blocking, export_scene_to_file_with_progress_blocking,
+    ExportFormat, ExportOptions, ExportScope,
 };
 use crate::canvas::importer::{
     decode_lod_upgrade_blocking, decode_micro64_batch_blocking,
@@ -33,7 +33,10 @@ use crate::canvas::item::{CanvasItemId, LodUpgradeTarget};
 use crate::canvas::layout::ArrangePreset;
 use crate::canvas::tile_cache::{bake_overview_tile_blocking, TileBakeResult};
 use crate::canvas::transform::TransformCacheKey;
-use crate::canvas::widget::{classify_wheel_gesture, CanvasWidgetEvent, WheelGesture};
+use crate::canvas::widget::{
+    classify_wheel_gesture_with_touchpad_hint, is_likely_touchpad_scroll, CanvasWidgetEvent,
+    WheelGesture,
+};
 use crate::canvas::CanvasWorkspace;
 use crate::io::archive::list_archive_images;
 use crate::io::converter::{
@@ -51,18 +54,20 @@ use crate::io::lossless_pack::{
 use crate::io::metadata::{inspect_metadata_bytes, ImageMetadataReport};
 use crate::io::project_rfb::{
     clear_recovery_draft, has_recovery_draft, load_rfb_project_with_progress_blocking,
-    recovery_draft_path, save_recovery_draft_blocking, save_rfb_project_with_options_blocking,
+    recovery_draft_path, save_recovery_draft_blocking, save_rfb_project_with_progress_blocking,
     LoadedProjectScene, RfbSaveSummary,
 };
-use crate::io::pur_format::{export_legacy_pur_blocking, load_pur_scene_with_progress_blocking};
+use crate::io::pur_format::{
+    export_legacy_pur_with_progress_blocking, load_pur_scene_with_progress_blocking,
+};
 use crate::io::settings::{
     load_settings, save_settings, AppSettings, AppThemeMode, DoubleClickBehavior,
     SavedDedupSetting,
 };
 use crate::io::source::{
     clear_all_embedded_assets, detect_project_kind, is_project_file_path,
-    is_supported_archive_path, retain_embedded_assets, MediaSource, ProjectFileKind,
-    ALL_IMAGE_EXTENSIONS, ARCHIVE_EXTENSIONS, PROJECT_EXTENSIONS,
+    is_supported_archive_path, is_supported_image_path, retain_embedded_assets, MediaSource,
+    ProjectFileKind, ALL_IMAGE_EXTENSIONS, ARCHIVE_EXTENSIONS, PROJECT_EXTENSIONS,
 };
 use crate::io::{format_file_size, read_clipboard_image};
 use crate::platform::explorer_order::list_directory_for_target;
@@ -149,7 +154,7 @@ pub enum Message {
     CanvasClipboardImported(u64, Result<(Option<PreparedCanvasAsset>, bool, DedupRegistry), String>),
 
     // Просмотрщик (папки с подпапками + покадровый режим)
-    ViewerListingReady(u64, Result<ViewerSourceListing, String>),
+    ViewerListingReady(u64, Option<MediaSource>, Result<ViewerSourceListing, String>),
     MediaDecoded {
         generation: u64,
         is_primary: bool,
@@ -166,12 +171,12 @@ pub enum Message {
     OpenExportModalTab(ExportModalTab),
     ExportModal(ExportModalAction),
     ExportSavePathPicked(Option<PathBuf>),
-    ExportFinished(Result<(PathBuf, u32, u32), String>),
+    ExportFinished(u64, Result<(PathBuf, u32, u32), String>),
     BatchExportFolderPicked(Option<PathBuf>),
     BatchExportFinished(u64, Result<BatchExportSummary, String>),
     BatchExportProgressTick,
     QuickCopyStitchToClipboard,
-    ClipboardStitchFinished(Result<(u32, u32), String>),
+    ClipboardStitchFinished(u64, Result<(u32, u32), String>),
 
     // Проекты (.rfb / .pur), авточерновик, прогресс загрузки, конвертер и метаданные
     OpenProjectDialog,
@@ -187,14 +192,14 @@ pub enum Message {
     QuickSaveOrOpenProjectModal,
     ProjectModal(ProjectModalAction),
     ProjectSaveRfbPathPicked(Option<PathBuf>),
-    ProjectSaved(Result<(PathBuf, RfbSaveSummary, u64), String>),
+    ProjectSaved(u64, Result<(PathBuf, RfbSaveSummary, u64), String>),
     ExtractOriginalsDirPicked {
         only_selected: bool,
         dir: Option<PathBuf>,
     },
     ExtractOriginalsFinished(u64, Result<ExtractOriginalsSummary, String>),
     ProjectExportPurPathPicked(Option<PathBuf>),
-    PurExportFinished(Result<(PathBuf, u64), String>),
+    PurExportFinished(u64, Result<(PathBuf, u64), String>),
     AutoDraftTick,
     AutoDraftFinished,
     ImportProgressTick,
@@ -328,7 +333,8 @@ pub struct RefLoupeApp {
     export_modal_tab: ExportModalTab,
     export_options: ExportOptions,
     export_custom_width_input: String,
-    is_exporting: bool,
+    active_stitch_tracker: Option<Arc<ImportProgressTracker>>,
+    stitch_export_generation: u64,
     batch_export_options: BatchExportOptions,
     batch_custom_max_side_input: String,
     active_batch_tracker: Option<Arc<ImportProgressTracker>>,
@@ -337,7 +343,8 @@ pub struct RefLoupeApp {
 
     project_modal_open: bool,
     project_strip_metadata: bool,
-    is_saving_project: bool,
+    active_project_tracker: Option<Arc<ImportProgressTracker>>,
+    project_save_generation: u64,
     is_saving_autodraft: bool,
     recovery_available: bool,
     drawer_panel: DrawerPanelState,
@@ -348,6 +355,7 @@ pub struct RefLoupeApp {
     pending_unsaved_action: Option<PendingUnsavedAction>,
     current_modifiers: Modifiers,
     last_cursor_window: Option<Point>,
+    last_touchpad_pan_at: Option<Instant>,
     is_fullscreen: bool,
 }
 
@@ -399,7 +407,8 @@ impl RefLoupeApp {
             export_modal_tab: ExportModalTab::StitchSingleFile,
             export_options: ExportOptions::default(),
             export_custom_width_input: String::new(),
-            is_exporting: false,
+            active_stitch_tracker: None,
+            stitch_export_generation: 0,
             batch_export_options: BatchExportOptions::default(),
             batch_custom_max_side_input: String::new(),
             active_batch_tracker: None,
@@ -407,7 +416,8 @@ impl RefLoupeApp {
             batch_export_status: None,
             project_modal_open: false,
             project_strip_metadata: false,
-            is_saving_project: false,
+            active_project_tracker: None,
+            project_save_generation: 0,
             is_saving_autodraft: false,
             recovery_available: has_recovery_draft(),
             drawer_panel: DrawerPanelState::default(),
@@ -417,6 +427,7 @@ impl RefLoupeApp {
             pending_unsaved_action: None,
             current_modifiers: Modifiers::empty(),
             last_cursor_window: None,
+            last_touchpad_pan_at: None,
             is_fullscreen: false,
         };
 
@@ -517,7 +528,10 @@ impl RefLoupeApp {
             );
         }
 
-        if self.active_batch_tracker.is_some() {
+        if self.active_batch_tracker.is_some()
+            || self.active_project_tracker.is_some()
+            || self.active_stitch_tracker.is_some()
+        {
             subs.push(
                 iced::time::every(Duration::from_millis(50))
                     .map(|_| Message::BatchExportProgressTick),
@@ -732,12 +746,16 @@ impl RefLoupeApp {
                 Task::none()
             }
 
-            Message::ViewerListingReady(gen_id, result) => {
+            Message::ViewerListingReady(gen_id, instant_source_opt, result) => {
                 if gen_id != self.preloader.current_generation() {
                     return Task::none();
                 }
                 match result {
                     Ok(listing) => {
+                        let same_instant_target = instant_source_opt.is_some()
+                            && instant_source_opt.as_ref()
+                                == listing.sources.get(listing.current_index);
+
                         self.viewer_feed = if listing.is_archive {
                             ViewerFeedKind::Archive
                         } else {
@@ -748,11 +766,25 @@ impl RefLoupeApp {
                         self.synced_with_explorer = listing.synced_with_explorer;
                         self.viewing_archive = listing.is_archive;
                         self.viewer_status_banner = None;
+
+                        if same_instant_target {
+                            // Мгновенно открытый кадр уже на экране (или додекодируется в этом же `gen_id`):
+                            // не сбрасываем его масштаб/кэш, а просто тихо догружаем соседей.
+                            self.preloader
+                                .evict_outside_window(&self.viewer_sources, self.current_index);
+                            self.reclaim_unused_embedded_assets();
+                            return self.spawn_viewer_neighbor_preloads(gen_id);
+                        }
+
                         self.preloader.clear();
                         self.reclaim_unused_embedded_assets();
                         self.navigate_to_index(self.current_index)
                     }
                     Err(err_msg) => {
+                        // Если мгновенный кадр уже успешно открыт — оставляем его на экране без ошибки
+                        if instant_source_opt.is_some() && self.active_media.is_some() {
+                            return Task::none();
+                        }
                         self.is_loading = false;
                         self.loading_error = Some(err_msg);
                         Task::none()
@@ -1366,6 +1398,18 @@ impl RefLoupeApp {
                         self.canvas_workspace.reset_selected_transforms();
                         self.schedule_canvas_lod_upgrades()
                     }
+                    ContextMenuAction::GroupSelected => {
+                        self.canvas_workspace.group_selected();
+                        Task::none()
+                    }
+                    ContextMenuAction::UngroupSelected => {
+                        self.canvas_workspace.ungroup_selected();
+                        Task::none()
+                    }
+                    ContextMenuAction::ExitGroup => {
+                        self.canvas_workspace.exit_entered_group();
+                        Task::none()
+                    }
                     ContextMenuAction::Arrange(preset) => {
                         self.canvas_workspace.arrange(preset);
                         self.schedule_canvas_lod_upgrades()
@@ -1596,6 +1640,15 @@ impl RefLoupeApp {
                         Message::BatchExportFolderPicked,
                     )
                 }
+                ExportModalAction::CancelStitchExport => {
+                    if let Some(tracker) = self.active_stitch_tracker.take() {
+                        tracker.cancel();
+                    }
+                    self.stitch_export_generation = self.stitch_export_generation.wrapping_add(1);
+                    self.canvas_workspace.last_status =
+                        Some("Склейка отменена пользователем".to_string());
+                    Task::none()
+                }
                 ExportModalAction::CancelBatchExport => {
                     if let Some(tracker) = self.active_batch_tracker.take() {
                         tracker.cancel();
@@ -1713,7 +1766,13 @@ impl RefLoupeApp {
                     path.set_extension(expected_ext);
                 }
 
-                self.is_exporting = true;
+                if let Some(prev) = self.active_stitch_tracker.take() {
+                    prev.cancel();
+                }
+                self.stitch_export_generation = self.stitch_export_generation.wrapping_add(1);
+                let gen_id = self.stitch_export_generation;
+                let tracker = ImportProgressTracker::new("Склейка фото (1:1)...");
+                self.active_stitch_tracker = Some(Arc::clone(&tracker));
                 self.canvas_workspace.last_status =
                     Some("Склейка оригиналов 1:1 и сохранение файла...".to_string());
 
@@ -1725,27 +1784,32 @@ impl RefLoupeApp {
 
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
-                            let (w, h) = export_scene_to_file_blocking(
+                        let res = tokio::task::spawn_blocking(move || {
+                            let (w, h) = export_scene_to_file_with_progress_blocking(
                                 &path,
                                 items,
                                 selected,
                                 annotations,
                                 selected_anns,
                                 opts,
+                                Some(&tracker),
                             )
                             .map_err(|e| e.to_string())?;
                             Ok((path, w, h))
                         })
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (gen_id, res)
                     },
-                    Message::ExportFinished,
+                    |(g, res)| Message::ExportFinished(g, res),
                 )
             }
 
-            Message::ExportFinished(result) => {
-                self.is_exporting = false;
+            Message::ExportFinished(gen_id, result) => {
+                if gen_id != self.stitch_export_generation {
+                    return Task::none();
+                }
+                self.active_stitch_tracker = None;
                 match result {
                     Ok((path, w, h)) => {
                         self.export_modal_open = false;
@@ -1782,8 +1846,11 @@ impl RefLoupeApp {
                 self.spawn_clipboard_stitch(quick_opts)
             }
 
-            Message::ClipboardStitchFinished(result) => {
-                self.is_exporting = false;
+            Message::ClipboardStitchFinished(gen_id, result) => {
+                if gen_id != self.stitch_export_generation {
+                    return Task::none();
+                }
+                self.active_stitch_tracker = None;
                 match result {
                     Ok((w, h)) => {
                         self.export_modal_open = false;
@@ -1967,9 +2034,21 @@ impl RefLoupeApp {
                     },
                     Message::ProjectExportPurPathPicked,
                 ),
+                ProjectModalAction::CancelSave => {
+                    if let Some(tracker) = self.active_project_tracker.take() {
+                        tracker.cancel();
+                    }
+                    self.project_save_generation = self.project_save_generation.wrapping_add(1);
+                    self.pending_unsaved_action = None;
+                    self.canvas_workspace.last_status =
+                        Some("Сохранение проекта отменено пользователем".to_string());
+                    Task::none()
+                }
                 ProjectModalAction::Close => {
                     self.project_modal_open = false;
-                    self.pending_unsaved_action = None;
+                    if self.active_project_tracker.is_none() {
+                        self.pending_unsaved_action = None;
+                    }
                     Task::none()
                 }
             },
@@ -1990,8 +2069,11 @@ impl RefLoupeApp {
                 self.spawn_save_rfb_to_path(path)
             }
 
-            Message::ProjectSaved(result) => {
-                self.is_saving_project = false;
+            Message::ProjectSaved(gen_id, result) => {
+                if gen_id != self.project_save_generation {
+                    return Task::none();
+                }
+                self.active_project_tracker = None;
                 match result {
                     Ok((path, summary, saved_rev)) => {
                         self.project_modal_open = false;
@@ -2126,27 +2208,43 @@ impl RefLoupeApp {
                 if needs_ext {
                     path.set_extension("pur");
                 }
-                self.is_saving_project = true;
+                if let Some(prev) = self.active_project_tracker.take() {
+                    prev.cancel();
+                }
+                self.project_save_generation = self.project_save_generation.wrapping_add(1);
+                let gen_id = self.project_save_generation;
+                let tracker = ImportProgressTracker::new("Экспорт в .pur (Legacy)...");
+                self.active_project_tracker = Some(Arc::clone(&tracker));
                 let items = self.canvas_workspace.items.clone();
                 let cam_off = self.canvas_workspace.camera.offset;
                 let cam_zoom = self.canvas_workspace.camera.zoom;
 
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
-                            let sz = export_legacy_pur_blocking(&path, items, cam_off, cam_zoom)
-                                .map_err(|e| e.to_string())?;
+                        let res = tokio::task::spawn_blocking(move || {
+                            let sz = export_legacy_pur_with_progress_blocking(
+                                &path,
+                                items,
+                                cam_off,
+                                cam_zoom,
+                                Some(&tracker),
+                            )
+                            .map_err(|e| e.to_string())?;
                             Ok((path, sz))
                         })
                         .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        (gen_id, res)
                     },
-                    Message::PurExportFinished,
+                    |(g, res)| Message::PurExportFinished(g, res),
                 )
             }
 
-            Message::PurExportFinished(result) => {
-                self.is_saving_project = false;
+            Message::PurExportFinished(gen_id, result) => {
+                if gen_id != self.project_save_generation {
+                    return Task::none();
+                }
+                self.active_project_tracker = None;
                 self.pending_unsaved_action = None;
                 match result {
                     Ok((path, sz)) => {
@@ -2172,7 +2270,7 @@ impl RefLoupeApp {
             Message::AutoDraftTick => {
                 if !self.canvas_workspace.is_dirty
                     || self.canvas_workspace.total_object_count() == 0
-                    || self.is_saving_project
+                    || self.active_project_tracker.is_some()
                     || self.is_saving_autodraft
                     || !self.should_auto_save_recovery_draft()
                 {
@@ -2884,6 +2982,7 @@ impl RefLoupeApp {
 
             Message::WindowUnfocused => {
                 self.current_modifiers = Modifiers::empty();
+                self.last_touchpad_pan_at = None;
                 self.viewer_space_held = false;
                 self.canvas_workspace.space_pan_held = false;
                 self.canvas_workspace.space_pan_dragged = false;
@@ -2977,7 +3076,21 @@ impl RefLoupeApp {
             (cursor_win.y - top_off).clamp(0.0, vp_h),
         );
 
-        match classify_wheel_gesture(delta, self.current_modifiers) {
+        let now = Instant::now();
+        let recent_touchpad_pan = self
+            .last_touchpad_pan_at
+            .map_or(false, |t| now.duration_since(t) <= Duration::from_millis(220));
+        if is_likely_touchpad_scroll(delta, self.current_modifiers) {
+            self.last_touchpad_pan_at = Some(now);
+        } else if self.current_modifiers.control() {
+            self.last_touchpad_pan_at = None;
+        }
+
+        match classify_wheel_gesture_with_touchpad_hint(
+            delta,
+            self.current_modifiers,
+            recent_touchpad_pan,
+        ) {
             WheelGesture::Ignore => Task::none(),
             WheelGesture::Zoom { steps } => match self.mode {
                 WorkspaceMode::Viewer => {
@@ -3128,11 +3241,35 @@ impl RefLoupeApp {
             if let Some(info) = snap.paused_scope {
                 active_pause_info = Some(info);
             } else {
-                layers.push(self.view_import_progress_overlay(tracker, is_light, true));
+                layers.push(self.view_import_progress_overlay(
+                    tracker,
+                    is_light,
+                    Message::CancelActiveImport,
+                ));
+            }
+        } else if !self.project_modal_open && self.active_project_tracker.is_some() {
+            if let Some(ref proj_tracker) = self.active_project_tracker {
+                layers.push(self.view_import_progress_overlay(
+                    proj_tracker,
+                    is_light,
+                    Message::ProjectModal(ProjectModalAction::CancelSave),
+                ));
+            }
+        } else if !self.export_modal_open && self.active_stitch_tracker.is_some() {
+            if let Some(ref stitch_tracker) = self.active_stitch_tracker {
+                layers.push(self.view_import_progress_overlay(
+                    stitch_tracker,
+                    is_light,
+                    Message::ExportModal(ExportModalAction::CancelStitchExport),
+                ));
             }
         } else if !self.export_modal_open {
             if let Some(ref batch_tracker) = self.active_batch_tracker {
-                layers.push(self.view_import_progress_overlay(batch_tracker, is_light, false));
+                layers.push(self.view_import_progress_overlay(
+                    batch_tracker,
+                    is_light,
+                    Message::ExportModal(ExportModalAction::CancelBatchExport),
+                ));
             }
         }
 
@@ -3172,7 +3309,7 @@ impl RefLoupeApp {
                 self.canvas_workspace.current_project_path.as_deref(),
                 self.canvas_workspace.items.len(),
                 self.canvas_workspace.annotations.len(),
-                self.is_saving_project,
+                self.active_project_tracker.as_deref(),
                 is_light,
                 Message::ProjectModal,
             ));
@@ -3209,7 +3346,7 @@ impl RefLoupeApp {
                 plan,
                 self.canvas_workspace.total_selected_count(),
                 self.canvas_workspace.annotations.len(),
-                self.is_exporting,
+                self.active_stitch_tracker.as_deref(),
                 batch_ctx,
                 is_light,
                 Message::ExportModal,
@@ -3248,7 +3385,7 @@ impl RefLoupeApp {
         &'a self,
         tracker: &'a ImportProgressTracker,
         is_light: bool,
-        is_import_job: bool,
+        cancel_msg: Message,
     ) -> Element<'a, Message> {
         let snap = tracker.detailed_snapshot();
         let phase_title = snap.phase_title;
@@ -3302,11 +3439,7 @@ impl RefLoupeApp {
         ))
         .padding([5, 10])
         .style(dock_button(false))
-        .on_press(if is_import_job {
-            Message::CancelActiveImport
-        } else {
-            Message::ExportModal(ExportModalAction::CancelBatchExport)
-        });
+        .on_press(cancel_msg);
 
         let card = container(
             column![
@@ -3529,12 +3662,50 @@ impl RefLoupeApp {
 
     fn begin_open_viewer_target(&mut self, target: PathBuf) -> Task<Message> {
         let gen_id = self.preloader.next_generation();
+        let gen_token = self.preloader.generation_token();
         self.slideshow.stop();
         self.menu_open = false;
         self.is_loading = true;
         self.loading_error = None;
 
-        Task::perform(
+        let mut tasks: Vec<Task<Message>> = Vec::with_capacity(2);
+        let instant_source_opt = if target.is_file()
+            && !is_supported_archive_path(&target)
+            && is_supported_image_path(&target)
+        {
+            let src = MediaSource::DiskFile(target.clone());
+            self.viewer_feed = ViewerFeedKind::Explorer;
+            self.viewer_sources = vec![src.clone()];
+            self.current_index = 0;
+            self.synced_with_explorer = false;
+            self.viewing_archive = false;
+            self.viewer_status_banner = None;
+            self.preloader.clear();
+
+            // Этап 1: мгновенное декодирование открытого файла, не дожидаясь чтения всей большой папки
+            let src_decode = src.clone();
+            tasks.push(Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        decode_source_blocking(&src_decode, gen_id, &gen_token)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                },
+                move |result| Message::MediaDecoded {
+                    generation: gen_id,
+                    is_primary: true,
+                    result,
+                },
+            ));
+            Some(src)
+        } else {
+            None
+        };
+
+        // Этап 2: фоновый сбор списка соседних изображений из папки или архива
+        tasks.push(Task::perform(
             async move {
                 let res =
                     tokio::task::spawn_blocking(move || -> Result<ViewerSourceListing, String> {
@@ -3572,10 +3743,12 @@ impl RefLoupeApp {
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
 
-                (gen_id, res)
+                (gen_id, instant_source_opt, res)
             },
-            |(g, res)| Message::ViewerListingReady(g, res),
-        )
+            |(g, inst, res)| Message::ViewerListingReady(g, inst, res),
+        ));
+
+        Task::batch(tasks)
     }
 
     fn spawn_canvas_batch_import(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
@@ -3621,7 +3794,13 @@ impl RefLoupeApp {
     }
 
     fn spawn_clipboard_stitch(&mut self, opts: ExportOptions) -> Task<Message> {
-        self.is_exporting = true;
+        if let Some(prev) = self.active_stitch_tracker.take() {
+            prev.cancel();
+        }
+        self.stitch_export_generation = self.stitch_export_generation.wrapping_add(1);
+        let gen_id = self.stitch_export_generation;
+        let tracker = ImportProgressTracker::new("Склейка 1:1 в буфер обмена...");
+        self.active_stitch_tracker = Some(Arc::clone(&tracker));
         self.canvas_workspace.last_status =
             Some("Склейка оригиналов 1:1 в буфер обмена...".to_string());
 
@@ -3632,20 +3811,22 @@ impl RefLoupeApp {
 
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    copy_stitched_to_clipboard_blocking(
+                let res = tokio::task::spawn_blocking(move || {
+                    copy_stitched_to_clipboard_with_progress_blocking(
                         items,
                         selected,
                         annotations,
                         selected_anns,
                         opts,
+                        Some(&tracker),
                     )
                     .map_err(|e| e.to_string())
                 })
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()))
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (gen_id, res)
             },
-            Message::ClipboardStitchFinished,
+            |(g, res)| Message::ClipboardStitchFinished(g, res),
         )
     }
 
@@ -3835,6 +4016,39 @@ impl RefLoupeApp {
             ));
         }
 
+        Task::batch(tasks)
+    }
+
+    fn spawn_viewer_neighbor_preloads(&self, gen_id: u64) -> Task<Message> {
+        if self.viewer_sources.len() <= 1 {
+            return Task::none();
+        }
+        let gen_token = self.preloader.generation_token();
+        let mut tasks = Vec::new();
+        for neighbor_src in self
+            .preloader
+            .missing_neighbors(&self.viewer_sources, self.current_index)
+        {
+            if matches!(neighbor_src, MediaSource::Clipboard { .. }) {
+                continue;
+            }
+            let token_bg = gen_token.clone();
+            tasks.push(Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        decode_source_blocking(&neighbor_src, gen_id, &token_bg)
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                },
+                move |result| Message::MediaDecoded {
+                    generation: gen_id,
+                    is_primary: false,
+                    result,
+                },
+            ));
+        }
         Task::batch(tasks)
     }
 
@@ -4110,7 +4324,13 @@ impl RefLoupeApp {
 
     fn spawn_save_rfb_to_path(&mut self, dest_path: PathBuf) -> Task<Message> {
         self.canvas_workspace.commit_text_edit();
-        self.is_saving_project = true;
+        if let Some(prev) = self.active_project_tracker.take() {
+            prev.cancel();
+        }
+        self.project_save_generation = self.project_save_generation.wrapping_add(1);
+        let gen_id = self.project_save_generation;
+        let tracker = ImportProgressTracker::new("Подготовка сохранения .rfb...");
+        self.active_project_tracker = Some(Arc::clone(&tracker));
         self.canvas_workspace.last_status =
             Some("Lossless-упаковка и сохранение проекта .rfb...".to_string());
 
@@ -4128,8 +4348,8 @@ impl RefLoupeApp {
 
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || {
-                    let summary = save_rfb_project_with_options_blocking(
+                let res = tokio::task::spawn_blocking(move || {
+                    let summary = save_rfb_project_with_progress_blocking(
                         &dest_path,
                         storage_mode,
                         items,
@@ -4140,14 +4360,16 @@ impl RefLoupeApp {
                         snap,
                         false,
                         pack_opts,
+                        Some(&tracker),
                     )
                     .map_err(|e| e.to_string())?;
                     Ok((dest_path, summary, saved_rev))
                 })
                 .await
-                .unwrap_or_else(|e| Err(e.to_string()))
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (gen_id, res)
             },
-            Message::ProjectSaved,
+            |(g, res)| Message::ProjectSaved(g, res),
         )
     }
 
@@ -4306,6 +4528,9 @@ impl RefLoupeApp {
         }
         if self.project_modal_open {
             if matches!(key, Key::Named(Named::Escape)) {
+                if self.active_project_tracker.is_some() {
+                    return self.update(Message::ProjectModal(ProjectModalAction::CancelSave));
+                }
                 self.project_modal_open = false;
                 self.pending_unsaved_action = None;
             }
@@ -4313,6 +4538,11 @@ impl RefLoupeApp {
         }
         if self.export_modal_open {
             if matches!(key, Key::Named(Named::Escape)) {
+                if self.active_stitch_tracker.is_some() {
+                    return self.update(Message::ExportModal(
+                        ExportModalAction::CancelStitchExport,
+                    ));
+                }
                 if self.active_batch_tracker.is_some() {
                     return self.update(Message::ExportModal(
                         ExportModalAction::CancelBatchExport,
@@ -4386,6 +4616,14 @@ impl RefLoupeApp {
                     }
                     'a' if self.mode != WorkspaceMode::Viewer => {
                         return self.update(Message::CanvasSelectAll);
+                    }
+                    'g' if self.mode != WorkspaceMode::Viewer => {
+                        if modifiers.shift() {
+                            self.canvas_workspace.ungroup_selected();
+                        } else {
+                            self.canvas_workspace.group_selected();
+                        }
+                        return Task::none();
                     }
                     's' => {
                         return if modifiers.shift() {
@@ -4479,6 +4717,12 @@ impl RefLoupeApp {
             Key::Named(Named::Escape) => {
                 if self.active_import_tracker.is_some() {
                     return self.update(Message::CancelActiveImport);
+                } else if self.active_project_tracker.is_some() {
+                    return self.update(Message::ProjectModal(ProjectModalAction::CancelSave));
+                } else if self.active_stitch_tracker.is_some() {
+                    return self.update(Message::ExportModal(
+                        ExportModalAction::CancelStitchExport,
+                    ));
                 } else if self.active_batch_tracker.is_some() {
                     return self.update(Message::ExportModal(
                         ExportModalAction::CancelBatchExport,
@@ -4510,6 +4754,8 @@ impl RefLoupeApp {
                 } else if self.mode != WorkspaceMode::Viewer {
                     if self.canvas_workspace.active_tool != AnnotationTool::Select {
                         self.canvas_workspace.active_tool = AnnotationTool::Select;
+                    } else if self.canvas_workspace.entered_group_id.is_some() {
+                        self.canvas_workspace.exit_entered_group();
                     } else if !self.canvas_workspace.selected.is_empty()
                         || !self.canvas_workspace.selected_annotations.is_empty()
                     {

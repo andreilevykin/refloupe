@@ -27,30 +27,45 @@ pub fn is_ignored_directory_name(name: &str) -> bool {
         )
 }
 
-/// Собирает список изображений для открытого файла или папки, включая все вложенные подпапки.
+/// Максимум элементов в открытом окне Проводника Windows, при котором опрашивается медленный COM-интерфейс `IFolderView2`.
+/// Для гигантских папок (> 1 500 файлов) сразу используется сверхбыстрый прямой обход диска (`read_dir`).
+const MAX_EXPLORER_COM_ITEMS: i32 = 1_500;
+
+/// Собирает список изображений для открытого файла или папки:
+/// - для одиночного файла быстро читает ТОЛЬКО его текущую папку (без обхода вложенных подпапок на десятки ГБ)
+///   и ищет индекс за O(N) по имени/лексическому ключу без единого `std::fs::canonicalize` на файл;
+/// - для явно открытой папки обходит её рекурсивно вместе со всеми подпапками.
 pub fn list_directory_for_target(target: &Path) -> Option<DirectoryListing> {
-    let (dir, active_file) = if target.is_dir() {
+    let is_folder_target = target.is_dir();
+    let (dir, active_file) = if is_folder_target {
         (target.to_path_buf(), None)
     } else {
         let parent = target.parent()?.to_path_buf();
         (parent, Some(target.to_path_buf()))
     };
 
-    let (mut files, synced_with_explorer) = match query_open_explorer_order(&dir) {
-        Some(mut explorer_files) if !explorer_files.is_empty() => {
-            let sub_files = read_subdirs_only_recursive_natural_sorted(&dir);
-            explorer_files.extend(sub_files);
-            (explorer_files, true)
+    let (mut files, synced_with_explorer) = if is_folder_target {
+        match query_open_explorer_order(&dir) {
+            Some(mut explorer_files) if !explorer_files.is_empty() => {
+                let sub_files = read_subdirs_only_recursive_natural_sorted(&dir);
+                explorer_files.extend(sub_files);
+                (explorer_files, true)
+            }
+            _ => (read_dir_recursive_natural_sorted(&dir), false),
         }
-        _ => (read_dir_recursive_natural_sorted(&dir), false),
+    } else {
+        match query_open_explorer_order(&dir) {
+            Some(explorer_files) if !explorer_files.is_empty() => (explorer_files, true),
+            _ => (read_dir_natural_sorted(&dir), false),
+        }
     };
 
+    let mut current_index = 0usize;
     if let Some(ref current) = active_file {
-        let norm_current = normalize_path_key(current);
-        if !files.iter().any(|p| normalize_path_key(p) == norm_current)
-            && current.is_file()
-            && is_supported_stage1_image(current)
-        {
+        if let Some(idx) = find_file_index_fast(&files, current) {
+            current_index = idx;
+        } else if current.is_file() && is_supported_stage1_image(current) {
+            current_index = files.len();
             files.push(current.clone());
         }
     }
@@ -59,14 +74,6 @@ pub fn list_directory_for_target(target: &Path) -> Option<DirectoryListing> {
         return None;
     }
 
-    let current_index = active_file
-        .as_ref()
-        .and_then(|curr| {
-            let key = normalize_path_key(curr);
-            files.iter().position(|p| normalize_path_key(p) == key)
-        })
-        .unwrap_or(0);
-
     Some(DirectoryListing {
         files,
         current_index,
@@ -74,16 +81,48 @@ pub fn list_directory_for_target(target: &Path) -> Option<DirectoryListing> {
     })
 }
 
+/// Быстрый поиск открытого файла в списке папки без `std::fs::canonicalize` на каждый элемент.
+fn find_file_index_fast(files: &[PathBuf], current: &Path) -> Option<usize> {
+    let target_lex = normalize_path_key_lexical(current);
+    if let Some(idx) = files
+        .iter()
+        .position(|p| normalize_path_key_lexical(p) == target_lex)
+    {
+        return Some(idx);
+    }
+
+    // Резервное сопоставление по имени файла (когда Проводник вернул путь в другом регистре/формате диска)
+    let target_name = current.file_name().and_then(|s| s.to_str())?.to_lowercase();
+    files.iter().position(|p| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.to_lowercase() == target_name)
+            .unwrap_or(false)
+    })
+}
+
 /// Чтение одного уровня папки с диска и сортировка в стиле Проводника Windows (`StrCmpLogicalW`).
+/// Использует `DirEntry::file_type()` (на Windows приходит сразу из `FindNextFileW` без лишних системных вызовов).
 pub fn read_dir_natural_sorted(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
 
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.is_file() && is_supported_stage1_image(path))
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_supported_stage1_image(&path) {
+            continue;
+        }
+        let is_file = match entry.file_type() {
+            Ok(ft) if ft.is_file() => true,
+            Ok(ft) if ft.is_symlink() => path.is_file(),
+            _ => false,
+        };
+        if is_file {
+            files.push(path);
+        }
+    }
 
     files.sort_by(|a, b| {
         let name_a = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -235,10 +274,9 @@ pub fn natural_filename_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Нормализует путь Windows для надёжного сравнения (убирает префикс `\\?\`, слэши в конце и регистр).
-pub fn normalize_path_key(path: &Path) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = resolved.to_string_lossy();
+/// Мгновенная лексическая нормализация пути без обращений к диску (`0` системных вызовов).
+pub fn normalize_path_key_lexical(path: &Path) -> String {
+    let raw = path.to_string_lossy();
 
     let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{}", rest)
@@ -248,13 +286,20 @@ pub fn normalize_path_key(path: &Path) -> String {
         raw.into_owned()
     };
 
-    let trimmed = if stripped.len() > 3 {
-        stripped.trim_end_matches(['\\', '/']).to_string()
+    let unified = stripped.replace('/', "\\");
+    let trimmed = if unified.len() > 3 {
+        unified.trim_end_matches('\\').to_string()
     } else {
-        stripped
+        unified
     };
 
     trimmed.to_lowercase()
+}
+
+/// Нормализует путь Windows для надёжного сравнения (убирает префикс `\\?\`, слэши в конце и регистр).
+pub fn normalize_path_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_path_key_lexical(&resolved)
 }
 
 #[cfg(target_os = "windows")]
@@ -359,8 +404,11 @@ fn query_open_explorer_order(target_dir: &Path) -> Option<Vec<PathBuf>> {
         let Ok(item_count) = (unsafe { folder_view.ItemCount(SVGIO_ALLVIEW) }) else {
             continue;
         };
+        if item_count <= 0 || item_count > MAX_EXPLORER_COM_ITEMS {
+            return None;
+        }
 
-        let mut ordered = Vec::with_capacity(item_count.max(0) as usize);
+        let mut ordered = Vec::with_capacity(item_count as usize);
         for idx in 0..item_count {
             let Ok(shell_item) = (unsafe { folder_view.GetItem::<IShellItem>(idx) }) else {
                 continue;
@@ -441,6 +489,36 @@ mod tests {
         assert!(found[0].ends_with("cover.png"));
         assert!(found[1].ends_with("a.jpg"));
         assert!(found[2].ends_with("b.webp"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_single_file_listing_skips_nested_subfolders_and_finds_index_fast() {
+        let base = std::env::temp_dir().join(format!(
+            "refloupe_fast_viewer_dir_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("heavy_sub")).unwrap();
+
+        let p1 = base.join("img_1.jpg");
+        let p2 = base.join("img_2.jpg");
+        let p10 = base.join("img_10.jpg");
+        std::fs::write(&p1, b"a").unwrap();
+        std::fs::write(&p2, b"b").unwrap();
+        std::fs::write(&p10, b"c").unwrap();
+        std::fs::write(base.join("heavy_sub").join("nested.jpg"), b"d").unwrap();
+
+        // Открытие одиночного файла быстро берёт только текущую папку без глубокой рекурсии
+        let single = list_directory_for_target(&p2).unwrap();
+        assert_eq!(single.files.len(), 3);
+        assert_eq!(single.current_index, 1);
+        assert!(single.files[2].ends_with("img_10.jpg"));
+
+        // Явное открытие папки по-прежнему включает подпапки
+        let folder = list_directory_for_target(&base).unwrap();
+        assert_eq!(folder.files.len(), 4);
 
         let _ = std::fs::remove_dir_all(&base);
     }

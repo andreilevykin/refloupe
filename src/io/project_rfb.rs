@@ -9,7 +9,7 @@ use glam::Vec2;
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 use rayon::prelude::*;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::canvas::annotations::{
@@ -20,14 +20,21 @@ use crate::canvas::importer::ImportProgressTracker;
 use crate::canvas::item::{CanvasItem, CanvasItemId};
 use crate::io::dedup::{compute_blake3, compute_dct_phash, DedupFingerprint, DedupMode, DedupRegistry};
 use crate::io::formats::{
-    build_lod_pyramid, build_missing_placeholder_bitmap, decode_for_canvas_lod,
-    decode_static_image, LodPyramid, RgbaBitmap,
+    build_lod_pyramid, build_missing_placeholder_bitmap, build_placeholder_lod,
+    decode_for_canvas_lod, decode_static_image, LodPyramid, RgbaBitmap,
 };
 use crate::io::lossless_pack::{
     encode_compact_lossless_preview, pack_lossless_bitmap, pack_lossless_bytes,
-    unpack_lossless_asset, LosslessPackOptions, COMP_NONE,
+    unpack_lossless_asset, LosslessPackOptions, COMP_NONE, COMP_WEBP_LOSSLESS,
 };
-use crate::io::source::{register_embedded_asset, MediaSource};
+use crate::io::source::{
+    rebind_rfb_embedded_assets, register_embedded_asset, register_rfb_sqlite_asset,
+    with_rfb_file_handles_released, MediaSource, RfbSqliteBacking,
+};
+
+/// Порог числа уникальных ресурсов, сверх которого `.rfb` без сохранённых превью
+/// открывается мгновенно ленивыми заглушками (как `.pur` 2.x), без декодирования всей доски на старте.
+const LAZY_RFB_OPEN_THRESHOLD: usize = 64;
 
 /// Режим хранения графики внутри проекта `.rfb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -229,8 +236,7 @@ pub fn save_rfb_project_blocking(
 }
 
 /// Атомарно сохраняет сцену холста и весь слой пометок в единый SQLite-файл `.rfb`
-/// с параллельной lossless-упаковкой на `rayon` (`Lossless WebP` + `Zstd` + опциональная очистка метаданных),
-/// укрупнёнными страницами SQLite (`16 КБ`) и `auto_vacuum = FULL`.
+/// (обёртка без трекера прогресса).
 #[allow(clippy::too_many_arguments)]
 pub fn save_rfb_project_with_options_blocking(
     dest_path: &Path,
@@ -244,7 +250,44 @@ pub fn save_rfb_project_with_options_blocking(
     clear_draft_on_success: bool,
     pack_opts: LosslessPackOptions,
 ) -> anyhow::Result<RfbSaveSummary> {
+    save_rfb_project_with_progress_blocking(
+        dest_path,
+        storage_mode,
+        items,
+        annotations,
+        camera_offset,
+        camera_zoom,
+        dedup_mode,
+        magnetic_snap_enabled,
+        clear_draft_on_success,
+        pack_opts,
+        None,
+    )
+}
+
+/// Атомарно сохраняет сцену холста и весь слой пометок в единый SQLite-файл `.rfb`
+/// с параллельной lossless-упаковкой на `rayon`, отдельной быстрой таблицей превью `asset_previews`
+/// для мгновенного повторного открытия, живым прогресс-баром, безопасной отменой и поддержкой `Ctrl+S`
+/// поверх уже открытого `.rfb` на Windows.
+#[allow(clippy::too_many_arguments)]
+pub fn save_rfb_project_with_progress_blocking(
+    dest_path: &Path,
+    storage_mode: ProjectStorageMode,
+    items: Vec<CanvasItem>,
+    annotations: Vec<AnnotationItem>,
+    camera_offset: Vec2,
+    camera_zoom: f32,
+    dedup_mode: DedupMode,
+    magnetic_snap_enabled: bool,
+    clear_draft_on_success: bool,
+    pack_opts: LosslessPackOptions,
+    tracker: Option<&ImportProgressTracker>,
+) -> anyhow::Result<RfbSaveSummary> {
     crate::io::atomic_write::ensure_not_in_sources(items.iter().map(|i| &i.source), dest_path)?;
+
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Сохранение проекта отменено пользователем");
+    }
 
     // Предварительно группируем карточки по уникальному `MediaSource`, чтобы не паковать дубликаты повторно,
     // и выполняем lossless-упаковку (`Lossless WebP` / `Zstd-9`) параллельно на всех ядрах CPU.
@@ -263,19 +306,50 @@ pub fn save_rfb_project_with_options_blocking(
         item_slot_map.push(slot);
     }
 
-    let prepared_unique: Vec<anyhow::Result<SerializedAssetRecord>> = unique_source_indices
+    if let Some(t) = tracker {
+        let title = if storage_mode == ProjectStorageMode::EmbedAll {
+            "Lossless-упаковка фото"
+        } else {
+            "Подготовка ссылок проекта"
+        };
+        t.set_phase(title, unique_source_indices.len());
+    }
+
+    let prepared_unique: Vec<anyhow::Result<Option<SerializedAssetRecord>>> = unique_source_indices
         .into_par_iter()
-        .map(|item_idx| serialize_item_asset(&items[item_idx], storage_mode, pack_opts))
+        .map(|item_idx| {
+            if tracker.map_or(false, |t| t.is_cancelled()) {
+                return Ok(None);
+            }
+            let rec = serialize_item_asset(&items[item_idx], storage_mode, pack_opts)?;
+            if let Some(t) = tracker {
+                t.inc();
+            }
+            Ok(Some(rec))
+        })
         .collect();
+
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Сохранение проекта отменено пользователем");
+    }
+
     let mut serialized_slots: Vec<SerializedAssetRecord> =
         Vec::with_capacity(prepared_unique.len());
     for res in prepared_unique {
-        serialized_slots.push(res?);
+        match res? {
+            Some(rec) => serialized_slots.push(rec),
+            None => anyhow::bail!("Сохранение проекта отменено пользователем"),
+        }
+    }
+
+    if let Some(t) = tracker {
+        t.set_phase("Запись файла .rfb...", items.len());
     }
 
     let tmp_guard = crate::io::atomic_write::TempSiblingPath::for_target(dest_path)?;
     let mut raw_assets_bytes: u64 = 0;
     let mut stored_assets_bytes: u64 = 0;
+    let mut rebind_map: HashMap<u64, (String, String)> = HashMap::new();
 
     {
         let mut conn = Connection::open(tmp_guard.path())?;
@@ -302,6 +376,10 @@ pub fn save_rfb_project_with_options_blocking(
                  blob_data BLOB,
                  preview_blob BLOB
              );
+             CREATE TABLE asset_previews (
+                 asset_key TEXT PRIMARY KEY,
+                 preview_blob BLOB NOT NULL
+             );
              CREATE TABLE canvas_items (
                  id INTEGER PRIMARY KEY,
                  asset_key TEXT NOT NULL,
@@ -318,7 +396,8 @@ pub fn save_rfb_project_with_options_blocking(
                  crop_u0 REAL NOT NULL,
                  crop_v0 REAL NOT NULL,
                  crop_u1 REAL NOT NULL,
-                 crop_v1 REAL NOT NULL
+                 crop_v1 REAL NOT NULL,
+                 group_id INTEGER
              );
              CREATE TABLE annotations (
                  id INTEGER PRIMARY KEY,
@@ -351,14 +430,34 @@ pub fn save_rfb_project_with_options_blocking(
         let mut registered_assets: HashMap<String, bool> = HashMap::new();
 
         for (item_idx, item) in items.iter().enumerate() {
+            if tracker.map_or(false, |t| t.is_cancelled()) {
+                drop(tx);
+                drop(conn);
+                anyhow::bail!("Сохранение проекта отменено пользователем");
+            }
+
             let prepared = &serialized_slots[item_slot_map[item_idx]];
             let asset_key = prepared.asset_key.clone();
+
+            if let (Some(emb_id), Some(_)) = (item.source.embedded_id(), &prepared.blob_data) {
+                rebind_map.insert(emb_id, (asset_key.clone(), prepared.ext.clone()));
+            }
 
             if !registered_assets.contains_key(&asset_key) {
                 if let Some(ref blob) = prepared.blob_data {
                     raw_assets_bytes = raw_assets_bytes.saturating_add(prepared.raw_size);
                     stored_assets_bytes = stored_assets_bytes.saturating_add(blob.len() as u64);
                 }
+                // Для `EmbedAll` (`blob_data IS NOT NULL`) пишем компактное 64px-превью в отдельную
+                // последовательную таблицу `asset_previews`, чтобы открытие `.rfb` никогда не трогало
+                // overflow-страницы тяжёлых `blob_data`. Для `LinkExternal` (`blob_data IS NULL`)
+                // дополнительно оставляем `assets.preview_blob` для обратной совместимости со старыми версиями.
+                let inline_preview = if prepared.blob_data.is_none() {
+                    prepared.preview_blob.as_deref()
+                } else {
+                    None
+                };
+
                 tx.execute(
                     "INSERT INTO assets (
                         asset_key, source_kind, primary_path, secondary_entry,
@@ -376,17 +475,25 @@ pub fn save_rfb_project_with_options_blocking(
                         prepared.raw_size as i64,
                         prepared.compression,
                         prepared.blob_data.as_deref(),
-                        prepared.preview_blob.as_deref(),
+                        inline_preview,
                     ],
                 )?;
+
+                if let Some(ref prev_bytes) = prepared.preview_blob {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO asset_previews (asset_key, preview_blob) VALUES (?1, ?2)",
+                        params![asset_key, prev_bytes.as_slice()],
+                    )?;
+                }
+
                 registered_assets.insert(asset_key.clone(), true);
             }
 
             tx.execute(
                 "INSERT INTO canvas_items (
                     id, asset_key, pos_x, pos_y, size_w, size_h, uncropped_w, uncropped_h,
-                    z_index, rotation_deg, flip_x, flip_y, crop_u0, crop_v0, crop_u1, crop_v1
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    z_index, rotation_deg, flip_x, flip_y, crop_u0, crop_v0, crop_u1, crop_v1, group_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     item.id as i64,
                     asset_key,
@@ -404,8 +511,13 @@ pub fn save_rfb_project_with_options_blocking(
                     item.crop_uv[1],
                     item.crop_uv[2],
                     item.crop_uv[3],
+                    item.group_id.map(|g| g as i64),
                 ],
             )?;
+
+            if let Some(t) = tracker {
+                t.inc();
+            }
         }
 
         for ann in &annotations {
@@ -420,7 +532,20 @@ pub fn save_rfb_project_with_options_blocking(
         tx.commit()?;
     }
 
-    tmp_guard.commit()?;
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Сохранение проекта отменено пользователем");
+    }
+
+    // Если сохраняем (`Ctrl+S`) поверх уже открытого `.rfb`, безопасно освобождаем read-only дескрипторы
+    // на время атомарной подмены файла и перепривязываем встроенные `RfbSqlite`-ресурсы к новым ключам.
+    with_rfb_file_handles_released(dest_path, || tmp_guard.commit())?;
+    if !rebind_map.is_empty() {
+        rebind_rfb_embedded_assets(
+            dest_path,
+            RfbSqliteBacking::new(dest_path.to_path_buf()),
+            &rebind_map,
+        );
+    }
 
     if clear_draft_on_success {
         clear_recovery_draft();
@@ -442,14 +567,20 @@ pub fn load_rfb_project_blocking(
     load_rfb_project_with_progress_blocking(path, is_recovery_draft, None)
 }
 
-/// Читает проект `.rfb` (или авточерновик `recovery.rfb`) с параллельной сборкой LOD-пирамид
-/// и сохранением карточек для временно недоступных внешних файлов (`missing_source = true`).
+/// Мгновенно открывает проект `.rfb` (или авточерновик `recovery.rfb`) без загрузки гигабайтов `blob_data` в RAM:
+/// 1. Читает лёгкое оглавление `assets` (без `blob_data`, не касаясь overflow-страниц SQLite) и компактные 64px-превью из `asset_previews`.
+/// 2. Для встроенных фото регистрирует ленивый `RfbSqliteBacking`, читающий оригиналы прямо из `.rfb` по требованию.
+/// 3. Малые доски (`<= 64`) и проекты с сохранёнными `asset_previews` сразу отображают реальные фото;
+///    крупные старые `.rfb` без превью открываются мгновенно заглушками и проявляются через быстрый `Micro64` + тайлы `512×512`.
 pub fn load_rfb_project_with_progress_blocking(
     path: &Path,
     is_recovery_draft: bool,
     tracker: Option<&ImportProgressTracker>,
 ) -> anyhow::Result<LoadedProjectScene> {
-    let conn = Connection::open(path)?;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
 
     let meta_str: String = conn.query_row(
         "SELECT value FROM project_meta WHERE key = 'scene_meta'",
@@ -459,29 +590,25 @@ pub fn load_rfb_project_with_progress_blocking(
     let meta: SceneMetaJson = serde_json::from_str(&meta_str)?;
     let dedup_mode = decode_dedup_mode(&meta.dedup_mode);
     let has_preview_col = table_has_column(&conn, "assets", "preview_blob");
+    let has_previews_table = table_exists(&conn, "asset_previews");
 
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("проект.rfb");
 
-
-    let mut raw_rows: Vec<RawAssetRow> = Vec::new();
+    // 1. Читаем ТОЛЬКО лёгкие метаданные ассетов (`blob_data IS NOT NULL` проверяется SQLite по заголовку строки
+    //    без чтения overflow-страниц многомегабайтных картинок!).
+    let mut meta_rows: Vec<AssetMetaRow> = Vec::new();
     {
-        let sql = if has_preview_col {
+        let mut stmt = conn.prepare(
             "SELECT asset_key, source_kind, primary_path, secondary_entry,
-                    display_label, ext, orig_w, orig_h, raw_size, compression, blob_data, preview_blob
-             FROM assets"
-        } else {
-            "SELECT asset_key, source_kind, primary_path, secondary_entry,
-                    display_label, ext, orig_w, orig_h, raw_size, compression, blob_data
-             FROM assets"
-        };
-
-        let mut stmt = conn.prepare(sql)?;
+                    display_label, ext, orig_w, orig_h, raw_size, compression,
+                    (blob_data IS NOT NULL)
+             FROM assets",
+        )?;
         let rows = stmt.query_map([], |row| {
-            let preview_opt = if has_preview_col {
-                row.get::<_, Option<Vec<u8>>>(11)?
-            } else {
-                None
-            };
-            Ok(RawAssetRow {
+            Ok(AssetMetaRow {
                 asset_key: row.get(0)?,
                 source_kind: row.get(1)?,
                 primary_path: row.get(2)?,
@@ -492,33 +619,90 @@ pub fn load_rfb_project_with_progress_blocking(
                 orig_h: row.get(7)?,
                 raw_size: row.get(8)?,
                 compression: row.get(9)?,
-                blob_opt: row.get(10)?,
-                preview_opt,
+                has_blob: row.get::<_, i32>(10)? != 0,
             })
         })?;
-
         for r in rows {
-            raw_rows.push(r?);
+            meta_rows.push(r?);
         }
     }
 
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("проект.rfb");
     if let Some(t) = tracker {
-        t.set_phase(format!("Загрузка «{}»", fname), raw_rows.len());
+        t.set_phase(format!("Открытие «{}»", fname), meta_rows.len());
     }
 
-    // Параллельная распаковка и декодирование всех ассетов проекта на всех ядрах CPU
-    let decoded_rows: Vec<Option<(String, DecodedAssetCacheEntry)>> = raw_rows
-        .into_par_iter()
+    // 2. Читаем компактные 64px-превью последовательно (сначала из быстрой таблицы `asset_previews`,
+    //    затем для `LinkExternal`-строк без `blob_data` из `assets.preview_blob`).
+    let mut previews_map: HashMap<String, Vec<u8>> = HashMap::new();
+    if has_previews_table {
+        if let Ok(mut stmt) = conn.prepare("SELECT asset_key, preview_blob FROM asset_previews") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            }) {
+                for pair in rows.flatten() {
+                    previews_map.insert(pair.0, pair.1);
+                }
+            }
+        }
+    }
+    if has_preview_col {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT asset_key, preview_blob FROM assets WHERE blob_data IS NULL AND preview_blob IS NOT NULL",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            }) {
+                for (k, v) in rows.flatten() {
+                    previews_map.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
+    // Для авточерновика `recovery.rfb` (который удаляется при следующем сохранении) читаем редкие встроенные блобы в RAM;
+    // для обычного `.rfb` все встроенные оригиналы читаются лениво с диска через `RfbSqliteBacking` (0 МБ в RAM!).
+    let mut recovery_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    if is_recovery_draft {
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT asset_key, blob_data FROM assets WHERE blob_data IS NOT NULL")
+        {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            }) {
+                for (k, v) in rows.flatten() {
+                    recovery_blobs.insert(k, v);
+                }
+            }
+        }
+    }
+
+    let rfb_db = (!is_recovery_draft).then(|| RfbSqliteBacking::new(path.to_path_buf()));
+    let use_lazy_mode = !is_recovery_draft && meta_rows.len() > LAZY_RFB_OPEN_THRESHOLD;
+    let shared_placeholder_lod = Arc::new(build_placeholder_lod());
+
+    let row_inputs: Vec<(AssetMetaRow, Option<Vec<u8>>, Option<Vec<u8>>)> = meta_rows
+        .into_iter()
         .map(|row| {
+            let prev = previews_map.remove(&row.asset_key);
+            let rec_blob = recovery_blobs.remove(&row.asset_key);
+            (row, prev, rec_blob)
+        })
+        .collect();
+
+    let decoded_rows: Vec<Option<(String, DecodedAssetCacheEntry)>> = row_inputs
+        .into_par_iter()
+        .map(|(row, preview_opt, recovery_blob_opt)| {
             if tracker.map_or(false, |t| t.is_cancelled()) {
                 return None;
             }
-
-            let entry_opt = decode_rfb_asset_row(row);
+            let entry_opt = build_rfb_asset_entry(
+                row,
+                preview_opt,
+                recovery_blob_opt,
+                rfb_db.as_ref(),
+                use_lazy_mode,
+                &shared_placeholder_lod,
+            );
             if let Some(t) = tracker {
                 t.inc();
             }
@@ -537,13 +721,13 @@ pub fn load_rfb_project_with_progress_blocking(
     for (asset_key, mut entry) in decoded_rows.into_iter().flatten() {
         if entry.is_missing {
             missing_linked_files += 1;
-        } else {
+        } else if !entry.lod.is_placeholder {
             let exact_hash = entry
                 .raw_bytes_for_dedup
                 .take()
                 .map(|raw_bytes| compute_blake3(&raw_bytes));
             let ref_bmp = &entry.lod.thumb_bmp;
-            let visual_phash = if ref_bmp.width > 0 && ref_bmp.height > 0 {
+            let visual_phash = if ref_bmp.width > 1 && ref_bmp.height > 1 {
                 Some(compute_dct_phash(&ref_bmp.rgba, ref_bmp.width, ref_bmp.height))
             } else {
                 None
@@ -557,15 +741,28 @@ pub fn load_rfb_project_with_progress_blocking(
         loaded_assets.insert(asset_key, entry);
     }
 
+    let has_group_col = table_has_column(&conn, "canvas_items", "group_id");
     let mut items = Vec::new();
     {
-        let mut stmt = conn.prepare(
+        let sql = if has_group_col {
+            "SELECT id, asset_key, pos_x, pos_y, size_w, size_h, uncropped_w, uncropped_h,
+                    z_index, rotation_deg, flip_x, flip_y, crop_u0, crop_v0, crop_u1, crop_v1, group_id
+             FROM canvas_items
+             ORDER BY z_index ASC"
+        } else {
             "SELECT id, asset_key, pos_x, pos_y, size_w, size_h, uncropped_w, uncropped_h,
                     z_index, rotation_deg, flip_x, flip_y, crop_u0, crop_v0, crop_u1, crop_v1
              FROM canvas_items
-             ORDER BY z_index ASC",
-        )?;
+             ORDER BY z_index ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], |row| {
+            let group_id = if has_group_col {
+                row.get::<_, Option<i64>>(16)?
+                    .and_then(|v| (v > 0).then_some(v as u64))
+            } else {
+                None
+            };
             Ok((
                 row.get::<_, i64>(0)? as u64,
                 row.get::<_, String>(1)?,
@@ -585,12 +782,27 @@ pub fn load_rfb_project_with_progress_blocking(
                     row.get::<_, f32>(14)?,
                     row.get::<_, f32>(15)?,
                 ],
+                group_id,
             ))
         })?;
 
         for r in rows {
-            let (id, asset_key, px, py, sw, sh, uw, uh, z_index, rot, flip_x, flip_y, crop_uv) =
-                r?;
+            let (
+                id,
+                asset_key,
+                px,
+                py,
+                sw,
+                sh,
+                uw,
+                uh,
+                z_index,
+                rot,
+                flip_x,
+                flip_y,
+                crop_uv,
+                group_id,
+            ) = r?;
 
             let Some(asset) = loaded_assets.get(&asset_key) else {
                 continue;
@@ -611,7 +823,9 @@ pub fn load_rfb_project_with_progress_blocking(
             item.flip_x = flip_x;
             item.flip_y = flip_y;
             item.crop_uv = crop_uv;
+            item.group_id = group_id;
             item.missing_source = asset.is_missing;
+            item.micro_only_lod = asset.micro_only_lod;
             item.dedup_fp = asset.dedup_fp;
             item.refresh_transform_cache(false);
             items.push(item);
@@ -663,7 +877,7 @@ pub fn load_rfb_project_with_progress_blocking(
         items,
         annotations,
         camera_offset: Vec2::new(meta.camera_offset[0], meta.camera_offset[1]),
-        camera_zoom: meta.camera_zoom.clamp(0.02, 32.0),
+        camera_zoom: meta.camera_zoom.clamp(0.001, 32.0),
         dedup_mode,
         dedup_registry,
         magnetic_snap_enabled: meta.magnetic_snap_enabled,
@@ -687,7 +901,16 @@ fn table_has_column(conn: &Connection, table: &str, col_name: &str) -> bool {
     false
 }
 
-struct RawAssetRow {
+fn table_exists(conn: &Connection, table_name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        [table_name],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+struct AssetMetaRow {
     asset_key: String,
     source_kind: String,
     primary_path: String,
@@ -698,8 +921,7 @@ struct RawAssetRow {
     orig_h: u32,
     raw_size: i64,
     compression: String,
-    blob_opt: Option<Vec<u8>>,
-    preview_opt: Option<Vec<u8>>,
+    has_blob: bool,
 }
 
 struct DecodedAssetCacheEntry {
@@ -707,66 +929,170 @@ struct DecodedAssetCacheEntry {
     orig_dims: (u32, u32),
     file_size_bytes: u64,
     lod: Arc<LodPyramid>,
+    micro_only_lod: bool,
     is_missing: bool,
     raw_bytes_for_dedup: Option<Vec<u8>>,
     dedup_fp: DedupFingerprint,
 }
 
-fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntry)> {
-
+fn build_rfb_asset_entry(
+    r: AssetMetaRow,
+    preview_opt: Option<Vec<u8>>,
+    recovery_blob_opt: Option<Vec<u8>>,
+    rfb_db: Option<&Arc<RfbSqliteBacking>>,
+    use_lazy_mode: bool,
+    shared_placeholder_lod: &Arc<LodPyramid>,
+) -> Option<(String, DecodedAssetCacheEntry)> {
     // 1. Встроенный полный блоб (EmbedAll или Clipboard / Embedded)
-    if let Some(blob) = r.blob_opt {
-        let unpacked = unpack_lossless_asset(&r.compression, blob, &r.ext).ok()?;
-        let raw_bytes = unpacked.bytes;
-        let effective_ext = unpacked.effective_ext;
-
-        let src = if r.source_kind == "disk" && !r.primary_path.is_empty() && Path::new(&r.primary_path).is_file() {
-            MediaSource::DiskFile(PathBuf::from(&r.primary_path))
-        } else if r.source_kind == "archive" && !r.primary_path.is_empty() && Path::new(&r.primary_path).is_file() {
-            let candidate = MediaSource::ArchiveEntry {
-                archive: PathBuf::from(&r.primary_path),
-                entry: r.secondary_entry.clone(),
-            };
-            if candidate.read_bytes().is_ok() {
-                candidate
-            } else {
-                register_embedded_asset(
-                    r.display_label.clone(),
-                    effective_ext.clone(),
-                    raw_bytes.clone(),
-                )
-            }
-        } else {
-            register_embedded_asset(
+    if r.has_blob {
+        // 1A. Авточерновик recovery.rfb: переносим редкий встроенный буфер в RAM, чтобы recovery.rfb можно было удалить
+        if let Some(blob) = recovery_blob_opt {
+            let unpacked = unpack_lossless_asset(&r.compression, blob, &r.ext).ok()?;
+            let raw_bytes = unpacked.bytes;
+            let effective_ext = unpacked.effective_ext;
+            let src = register_embedded_asset(
                 r.display_label.clone(),
                 effective_ext.clone(),
                 raw_bytes.clone(),
-            )
-        };
+            );
+            if let Ok((decoded_dims, scaled_bmp)) = decode_for_canvas_lod(&effective_ext, &raw_bytes)
+            {
+                let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
+                let file_size = (r.raw_size.max(0) as u64).max(raw_bytes.len() as u64);
+                return Some((
+                    r.asset_key,
+                    DecodedAssetCacheEntry {
+                        source: src,
+                        orig_dims: (decoded_dims.0.max(r.orig_w), decoded_dims.1.max(r.orig_h)),
+                        file_size_bytes: file_size,
+                        lod,
+                        micro_only_lod: false,
+                        is_missing: false,
+                        raw_bytes_for_dedup: Some(raw_bytes),
+                        dedup_fp: DedupFingerprint::default(),
+                    },
+                ));
+            }
+            return None;
+        }
 
-        if let Ok((decoded_dims, scaled_bmp)) = decode_for_canvas_lod(&effective_ext, &raw_bytes) {
-            let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
-            let file_size = (r.raw_size.max(0) as u64).max(raw_bytes.len() as u64);
+        // 1B. Обычный файл `.rfb`: ленивый дисковый читатель `RfbSqliteBacking` (0 МБ оригиналов в RAM!)
+        let db = rfb_db?;
+        let effective_ext = if r.compression == COMP_WEBP_LOSSLESS {
+            "webp".to_string()
+        } else {
+            r.ext.to_ascii_lowercase()
+        };
+        let src = register_rfb_sqlite_asset(
+            r.display_label.clone(),
+            effective_ext.clone(),
+            Arc::clone(db),
+            r.asset_key.clone(),
+            r.ext.clone(),
+        );
+        let file_size = r.raw_size.max(0) as u64;
+
+        // Быстрый путь №1: если в `.rfb` сохранено компактное 64px-превью в `asset_previews`,
+        // декодируем только его (~0.04 мс) и открываем всю доску сразу с реальными картинками!
+        if let Some(prev_bytes) = preview_opt.as_deref() {
+            if let Some(prev_bmp) = decode_preview_blob_auto(prev_bytes) {
+                let lod = Arc::new(build_lod_pyramid(&prev_bmp));
+                return Some((
+                    r.asset_key,
+                    DecodedAssetCacheEntry {
+                        source: src,
+                        orig_dims: (r.orig_w.max(prev_bmp.width), r.orig_h.max(prev_bmp.height)),
+                        file_size_bytes: file_size,
+                        lod,
+                        micro_only_lod: true,
+                        is_missing: false,
+                        raw_bytes_for_dedup: None,
+                        dedup_fp: DedupFingerprint::default(),
+                    },
+                ));
+            }
+        }
+
+        // Быстрый путь №2: крупный старый `.rfb` (> 64 фото без `asset_previews`) —
+        // мгновенно отдаём заглушки, а фоновый `Micro64` + тайлы `512×512` плавно проявляют всю доску!
+        if use_lazy_mode {
             return Some((
                 r.asset_key,
                 DecodedAssetCacheEntry {
                     source: src,
-                    orig_dims: (decoded_dims.0.max(r.orig_w), decoded_dims.1.max(r.orig_h)),
+                    orig_dims: (r.orig_w.max(1), r.orig_h.max(1)),
                     file_size_bytes: file_size,
-                    lod,
+                    lod: Arc::clone(shared_placeholder_lod),
+                    micro_only_lod: false,
                     is_missing: false,
-                    raw_bytes_for_dedup: Some(raw_bytes),
-                dedup_fp: DedupFingerprint::default(),
+                    raw_bytes_for_dedup: None,
+                    dedup_fp: DedupFingerprint::default(),
                 },
             ));
         }
+
+        // Маленький старый `.rfb` (<= 64 фото без `asset_previews`): читаем и декодируем сразу
+        if let Ok(raw_bytes) = db.read_unpacked_asset(&r.asset_key, &r.ext) {
+            if let Ok((decoded_dims, scaled_bmp)) =
+                decode_for_canvas_lod(&effective_ext, &raw_bytes)
+            {
+                let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
+                return Some((
+                    r.asset_key,
+                    DecodedAssetCacheEntry {
+                        source: src,
+                        orig_dims: (decoded_dims.0.max(r.orig_w), decoded_dims.1.max(r.orig_h)),
+                        file_size_bytes: file_size.max(raw_bytes.len() as u64),
+                        lod,
+                        micro_only_lod: false,
+                        is_missing: false,
+                        raw_bytes_for_dedup: Some(raw_bytes),
+                        dedup_fp: DedupFingerprint::default(),
+                    },
+                ));
+            }
+        }
+        return None;
     }
 
     // 2. Внешняя ссылка на файл диска (`LinkExternal`)
     if r.source_kind == "disk" {
         let disk_path = PathBuf::from(&r.primary_path);
         let source = MediaSource::DiskFile(disk_path.clone());
-        if let Ok(bytes) = std::fs::read(&disk_path) {
+
+        if use_lazy_mode {
+            if disk_path.is_file() {
+                if let Some(prev_bmp) = preview_opt.as_deref().and_then(decode_preview_blob_auto) {
+                    let lod = Arc::new(build_lod_pyramid(&prev_bmp));
+                    return Some((
+                        r.asset_key,
+                        DecodedAssetCacheEntry {
+                            source,
+                            orig_dims: (r.orig_w.max(prev_bmp.width), r.orig_h.max(prev_bmp.height)),
+                            file_size_bytes: r.raw_size.max(0) as u64,
+                            lod,
+                            micro_only_lod: true,
+                            is_missing: false,
+                            raw_bytes_for_dedup: None,
+                            dedup_fp: DedupFingerprint::default(),
+                        },
+                    ));
+                }
+                return Some((
+                    r.asset_key,
+                    DecodedAssetCacheEntry {
+                        source,
+                        orig_dims: (r.orig_w.max(1), r.orig_h.max(1)),
+                        file_size_bytes: r.raw_size.max(0) as u64,
+                        lod: Arc::clone(shared_placeholder_lod),
+                        micro_only_lod: false,
+                        is_missing: false,
+                        raw_bytes_for_dedup: None,
+                        dedup_fp: DedupFingerprint::default(),
+                    },
+                ));
+            }
+        } else if let Ok(bytes) = std::fs::read(&disk_path) {
             if let Ok((decoded_dims, scaled_bmp)) = decode_for_canvas_lod(&r.ext, &bytes) {
                 let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
                 let file_size = (r.raw_size.max(0) as u64).max(bytes.len() as u64);
@@ -777,17 +1103,17 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                         orig_dims: (decoded_dims.0.max(r.orig_w), decoded_dims.1.max(r.orig_h)),
                         file_size_bytes: file_size,
                         lod,
+                        micro_only_lod: false,
                         is_missing: false,
                         raw_bytes_for_dedup: Some(bytes),
-                dedup_fp: DedupFingerprint::default(),
+                        dedup_fp: DedupFingerprint::default(),
                     },
                 ));
             }
         }
 
         // Внешний файл временно недоступен — НЕ ТЕРЯЕМ КАРТОЧКУ: восстанавливаем резервное превью и путь!
-        let fallback_bmp = r
-            .preview_opt
+        let fallback_bmp = preview_opt
             .as_deref()
             .and_then(decode_preview_blob_auto)
             .unwrap_or_else(|| build_missing_placeholder_bitmap(r.orig_w, r.orig_h));
@@ -799,6 +1125,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                 orig_dims: (r.orig_w.max(1), r.orig_h.max(1)),
                 file_size_bytes: r.raw_size.max(0) as u64,
                 lod,
+                micro_only_lod: false,
                 is_missing: true,
                 raw_bytes_for_dedup: None,
                 dedup_fp: DedupFingerprint::default(),
@@ -808,11 +1135,45 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
 
     // 3. Внешняя ссылка на запись внутри архива (`LinkExternal`)
     if r.source_kind == "archive" {
+        let archive_path = PathBuf::from(&r.primary_path);
         let source = MediaSource::ArchiveEntry {
-            archive: PathBuf::from(&r.primary_path),
+            archive: archive_path.clone(),
             entry: r.secondary_entry.clone(),
         };
-        if let Ok(arc_bytes) = source.read_bytes() {
+
+        if use_lazy_mode {
+            if archive_path.is_file() {
+                if let Some(prev_bmp) = preview_opt.as_deref().and_then(decode_preview_blob_auto) {
+                    let lod = Arc::new(build_lod_pyramid(&prev_bmp));
+                    return Some((
+                        r.asset_key,
+                        DecodedAssetCacheEntry {
+                            source,
+                            orig_dims: (r.orig_w.max(prev_bmp.width), r.orig_h.max(prev_bmp.height)),
+                            file_size_bytes: r.raw_size.max(0) as u64,
+                            lod,
+                            micro_only_lod: true,
+                            is_missing: false,
+                            raw_bytes_for_dedup: None,
+                            dedup_fp: DedupFingerprint::default(),
+                        },
+                    ));
+                }
+                return Some((
+                    r.asset_key,
+                    DecodedAssetCacheEntry {
+                        source,
+                        orig_dims: (r.orig_w.max(1), r.orig_h.max(1)),
+                        file_size_bytes: r.raw_size.max(0) as u64,
+                        lod: Arc::clone(shared_placeholder_lod),
+                        micro_only_lod: false,
+                        is_missing: false,
+                        raw_bytes_for_dedup: None,
+                        dedup_fp: DedupFingerprint::default(),
+                    },
+                ));
+            }
+        } else if let Ok(arc_bytes) = source.read_bytes() {
             if let Ok((decoded_dims, scaled_bmp)) = decode_for_canvas_lod(&r.ext, &arc_bytes) {
                 let lod = Arc::new(build_lod_pyramid(&scaled_bmp));
                 let file_size = (r.raw_size.max(0) as u64).max(arc_bytes.len() as u64);
@@ -823,16 +1184,16 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                         orig_dims: (decoded_dims.0.max(r.orig_w), decoded_dims.1.max(r.orig_h)),
                         file_size_bytes: file_size,
                         lod,
+                        micro_only_lod: false,
                         is_missing: false,
                         raw_bytes_for_dedup: Some((*arc_bytes).clone()),
-                dedup_fp: DedupFingerprint::default(),
+                        dedup_fp: DedupFingerprint::default(),
                     },
                 ));
             }
         }
 
-        let fallback_bmp = r
-            .preview_opt
+        let fallback_bmp = preview_opt
             .as_deref()
             .and_then(decode_preview_blob_auto)
             .unwrap_or_else(|| build_missing_placeholder_bitmap(r.orig_w, r.orig_h));
@@ -844,6 +1205,7 @@ fn decode_rfb_asset_row(r: RawAssetRow) -> Option<(String, DecodedAssetCacheEntr
                 orig_dims: (r.orig_w.max(1), r.orig_h.max(1)),
                 file_size_bytes: r.raw_size.max(0) as u64,
                 lod,
+                micro_only_lod: false,
                 is_missing: true,
                 raw_bytes_for_dedup: None,
                 dedup_fp: DedupFingerprint::default(),
@@ -939,6 +1301,9 @@ fn serialize_item_asset(
 
         (MediaSource::Clipboard { id, .. }, _) => {
             let packed = pack_lossless_bitmap(item.best_in_memory_bitmap())?;
+            let preview_bytes = (!item.lod.is_placeholder && item.lod.thumb_bmp.width > 1)
+                .then(|| encode_compact_lossless_preview(&item.lod.thumb_bmp).ok())
+                .flatten();
             Ok(SerializedAssetRecord {
                 asset_key: format!("clipboard_asset_{}", id),
                 source_kind: "embedded",
@@ -949,7 +1314,7 @@ fn serialize_item_asset(
                 raw_size: packed.original_size,
                 compression: packed.compression,
                 blob_data: Some(packed.data),
-                preview_blob: None,
+                preview_blob: preview_bytes,
             })
         }
 
@@ -971,6 +1336,9 @@ fn serialize_item_asset(
                     let hash = blake3::hash(&raw_arc).to_hex().to_string();
                     let asset_key = format!("blob:{}", hash);
                     let packed = pack_lossless_bytes(&raw_arc, &ext, pack_opts);
+                    let preview_bytes = (!item.lod.is_placeholder && item.lod.thumb_bmp.width > 1)
+                        .then(|| encode_compact_lossless_preview(&item.lod.thumb_bmp).ok())
+                        .flatten();
 
                     return Ok(SerializedAssetRecord {
                         asset_key,
@@ -982,7 +1350,7 @@ fn serialize_item_asset(
                         raw_size: packed.original_size,
                         compression: packed.compression,
                         blob_data: Some(packed.data),
-                        preview_blob: None,
+                        preview_blob: preview_bytes,
                     });
                 }
             }
@@ -1254,7 +1622,7 @@ mod tests {
 
     #[test]
     fn test_rfb_sqlite_embed_save_and_load_roundtrip() {
-        let tmp_path = std::env::temp_dir().join("refloupe_test_board.rfb");
+        let tmp_path = std::env::temp_dir().join(format!("refloupe_test_board_{}.rfb", std::process::id()));
         let bmp = RgbaBitmap {
             width: 32,
             height: 24,
@@ -1278,6 +1646,7 @@ mod tests {
         );
         item.crop_uv = [0.1, 0.0, 0.9, 1.0];
         item.flip_x = true;
+        item.group_id = Some(42);
 
         let sticky = AnnotationItem::new_sticky(
             3,
@@ -1307,6 +1676,7 @@ mod tests {
         assert_eq!(loaded.items[0].id, 7);
         assert!(!loaded.items[0].missing_source);
         assert!(loaded.items[0].flip_x);
+        assert_eq!(loaded.items[0].group_id, Some(42));
         assert!((loaded.items[0].crop_uv[0] - 0.1).abs() < 1e-4);
         assert_eq!(loaded.dedup_mode, DedupMode::ExactAndVisual);
         assert!((loaded.camera_zoom - 1.25).abs() < 1e-4);
@@ -1317,8 +1687,8 @@ mod tests {
     #[test]
     fn test_missing_linked_external_file_survives_load_and_resave_without_data_loss() {
         let tmp_dir = std::env::temp_dir();
-        let ext_photo_path = tmp_dir.join("refloupe_linked_warrior_ref.png");
-        let rfb_path = tmp_dir.join("refloupe_missing_link_guard.rfb");
+        let ext_photo_path = tmp_dir.join(format!("refloupe_linked_warrior_ref_{}.png", std::process::id()));
+        let rfb_path = tmp_dir.join(format!("refloupe_missing_link_guard_{}.rfb", std::process::id()));
 
         let bmp = RgbaBitmap {
             width: 48,
@@ -1401,9 +1771,9 @@ mod tests {
         use std::io::Cursor;
 
         let tmp_dir = std::env::temp_dir();
-        let src_bmp_path = tmp_dir.join("refloupe_lossless_src_v13.bmp");
-        let src_png_path = tmp_dir.join("refloupe_lossless_src_v13.png");
-        let rfb_path = tmp_dir.join("refloupe_lossless_packed_v13.rfb");
+        let src_bmp_path = tmp_dir.join(format!("refloupe_lossless_src_v13_{}.bmp", std::process::id()));
+        let src_png_path = tmp_dir.join(format!("refloupe_lossless_src_v13_{}.png", std::process::id()));
+        let rfb_path = tmp_dir.join(format!("refloupe_lossless_packed_v13_{}.rfb", std::process::id()));
 
         // 1. Несжатый 160×120 BMP (~76 КБ) — гарантированно сжимается > 70% без единой потери пикселя
         let mut rgba_bmp = Vec::with_capacity(160 * 120 * 4);
@@ -1511,6 +1881,140 @@ mod tests {
             image::load_from_memory(&restored_png).unwrap().to_rgba8().into_raw(),
             rgba_png
         );
+
+        let _ = std::fs::remove_file(&rfb_path);
+    }
+
+    #[test]
+    fn test_rfb_save_progress_and_cancel_preserves_existing_file() {
+        let rfb_path = std::env::temp_dir().join(format!(
+            "refloupe_cancel_guard_{}.rfb",
+            std::process::id()
+        ));
+        let original_sentinel = b"EXISTING_GOOD_PROJECT_BYTES";
+        std::fs::write(&rfb_path, original_sentinel).unwrap();
+
+        let bmp = RgbaBitmap {
+            width: 32,
+            height: 24,
+            rgba: vec![180u8; 32 * 24 * 4],
+        };
+        let mut lod = build_lod_pyramid(&bmp);
+        lod.in_memory_original = Some(Arc::new(bmp));
+        let item = CanvasItem::new(
+            1,
+            MediaSource::Clipboard {
+                id: 1,
+                label: "clip.png".to_string(),
+            },
+            Vec2::ZERO,
+            Vec2::new(32.0, 24.0),
+            (32, 24),
+            1024,
+            1,
+            Arc::new(lod),
+        );
+
+        let tracker = ImportProgressTracker::new("Сохранение");
+        tracker.cancel();
+        let res = save_rfb_project_with_progress_blocking(
+            &rfb_path,
+            ProjectStorageMode::EmbedAll,
+            vec![item],
+            Vec::new(),
+            Vec2::ZERO,
+            1.0,
+            DedupMode::ExactOnly,
+            true,
+            false,
+            LosslessPackOptions::default(),
+            Some(&tracker),
+        );
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&rfb_path).unwrap(), original_sentinel);
+        let _ = std::fs::remove_file(&rfb_path);
+    }
+
+    #[test]
+    fn test_rfb_lazy_open_with_asset_previews_and_safe_resave_overwrite() {
+        let rfb_path = std::env::temp_dir().join(format!(
+            "refloupe_lazy70_resave_{}.rfb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&rfb_path);
+
+        let mut items = Vec::new();
+        for idx in 0..70u64 {
+            let color = [((idx * 3) & 255) as u8, 120, 200, 255];
+            let bmp = RgbaBitmap {
+                width: 32,
+                height: 24,
+                rgba: color.repeat(32 * 24),
+            };
+            let png = encode_bitmap_as_png(&bmp).unwrap();
+            let src = register_embedded_asset(format!("lazy_{}.png", idx), "png".to_string(), png.clone());
+            let lod = Arc::new(build_lod_pyramid(&bmp));
+            items.push(CanvasItem::new(
+                idx + 1,
+                src,
+                Vec2::new((idx % 10) as f32 * 40.0, (idx / 10) as f32 * 30.0),
+                Vec2::new(32.0, 24.0),
+                (32, 24),
+                png.len() as u64,
+                (idx + 1) as i64,
+                lod,
+            ));
+        }
+
+        let save_tracker = ImportProgressTracker::new("Сохранение");
+        let summary = save_rfb_project_with_progress_blocking(
+            &rfb_path,
+            ProjectStorageMode::EmbedAll,
+            items,
+            Vec::new(),
+            Vec2::ZERO,
+            0.005,
+            DedupMode::ExactOnly,
+            true,
+            false,
+            LosslessPackOptions::default(),
+            Some(&save_tracker),
+        )
+        .unwrap();
+        assert!(summary.file_size_bytes > 1024);
+        let (_, done, total) = save_tracker.snapshot();
+        assert_eq!(done, 70);
+        assert_eq!(total, 70);
+
+        // Открываем: все 70 карточек сразу получают компактное превью из `asset_previews` (`micro_only_lod = true`),
+        // а оригиналы читаются лениво с диска через `RfbSqliteBacking`, и зум 0.005 сохраняется без обрезания до 0.02!
+        let loaded = load_rfb_project_blocking(&rfb_path, false).unwrap();
+        assert_eq!(loaded.items.len(), 70);
+        assert!((loaded.camera_zoom - 0.005).abs() < 1e-5);
+        assert!(loaded.items[0].micro_only_lod);
+        assert!(!loaded.items[0].lod.is_placeholder);
+        let bytes_before = loaded.items[0].source.read_bytes().unwrap();
+        assert!(!bytes_before.is_empty());
+
+        // Пересохраняем поверх ТОГО ЖЕ открытого `.rfb` (`Ctrl+S`) — файловые дескрипторы освобождаются безопасно!
+        save_rfb_project_with_progress_blocking(
+            &rfb_path,
+            ProjectStorageMode::EmbedAll,
+            loaded.items.clone(),
+            Vec::new(),
+            Vec2::ZERO,
+            0.005,
+            DedupMode::ExactOnly,
+            true,
+            false,
+            LosslessPackOptions::default(),
+            None,
+        )
+        .unwrap();
+
+        // После пересохранения открытые карточки продолжают лениво читаться без ошибок!
+        let bytes_after = loaded.items[0].source.read_bytes().unwrap();
+        assert!(!bytes_after.is_empty());
 
         let _ = std::fs::remove_file(&rfb_path);
     }

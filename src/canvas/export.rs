@@ -15,6 +15,7 @@ use crate::canvas::annotations::{
     resolve_arrow_segment, wrap_sticky_text, AnnotationId, AnnotationItem, AnnotationKind,
     ShapeKind,
 };
+use crate::canvas::importer::ImportProgressTracker;
 use crate::canvas::item::{CanvasItem, CanvasItemId};
 use crate::canvas::transform::apply_nondestructive_transform;
 use crate::io::converter::{BatchExportJobItem, BatchExportScope};
@@ -272,7 +273,8 @@ pub fn compute_export_plan(
     })
 }
 
-/// Выполняет экспорт сцены в выбранный файл (`PNG`, `WebP`, `JPEG` или гибридный векторно-растровый `SVG`).
+/// Выполняет экспорт сцены в выбранный файл (`PNG`, `WebP`, `JPEG` или `SVG`) без трекера прогресса.
+#[allow(dead_code)]
 pub fn export_scene_to_file_blocking(
     path: &Path,
     items: Vec<CanvasItem>,
@@ -281,6 +283,32 @@ pub fn export_scene_to_file_blocking(
     selected_annotations: HashSet<AnnotationId>,
     options: ExportOptions,
 ) -> anyhow::Result<(u32, u32)> {
+    export_scene_to_file_with_progress_blocking(
+        path,
+        items,
+        selected,
+        annotations,
+        selected_annotations,
+        options,
+        None,
+    )
+}
+
+/// Выполняет экспорт сцены в выбранный файл (`PNG`, `WebP`, `JPEG` или `SVG`) с живым прогресс-баром и безопасной отменой.
+#[allow(clippy::too_many_arguments)]
+pub fn export_scene_to_file_with_progress_blocking(
+    path: &Path,
+    items: Vec<CanvasItem>,
+    selected: HashSet<CanvasItemId>,
+    annotations: Vec<AnnotationItem>,
+    selected_annotations: HashSet<AnnotationId>,
+    options: ExportOptions,
+    tracker: Option<&ImportProgressTracker>,
+) -> anyhow::Result<(u32, u32)> {
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Экспорт склейки отменён пользователем");
+    }
+
     let plan = compute_export_plan(
         &items,
         &selected,
@@ -293,26 +321,42 @@ pub fn export_scene_to_file_blocking(
     crate::io::atomic_write::ensure_not_in_sources(items.iter().map(|i| &i.source), path)?;
 
     if options.format == ExportFormat::Svg {
-        let svg_doc = build_hybrid_svg_document(
+        let svg_doc = build_hybrid_svg_document_with_progress(
             &plan,
             &items,
             &selected,
             &annotations,
             &selected_annotations,
             &options,
+            tracker,
         )?;
+        if tracker.map_or(false, |t| t.is_cancelled()) {
+            anyhow::bail!("Экспорт склейки отменён пользователем");
+        }
+        if let Some(t) = tracker {
+            t.set_phase_title_only("Запись SVG на диск...");
+        }
         crate::io::atomic_write::atomic_write_bytes(path, svg_doc.as_bytes())?;
         return Ok(plan.output_dims);
     }
 
-    let stitched = render_stitched_rgba_blocking(
+    let stitched = render_stitched_rgba_with_progress_blocking(
         &plan,
         &items,
         &selected,
         &annotations,
         &selected_annotations,
         &options,
+        tracker,
     )?;
+
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Экспорт склейки отменён пользователем");
+    }
+
+    if let Some(t) = tracker {
+        t.set_phase_title_only(format!("Кодирование {}...", options.format.label()));
+    }
 
     let mut encoded = Vec::new();
     match options.format {
@@ -354,12 +398,17 @@ pub fn export_scene_to_file_blocking(
         ExportFormat::Svg => unreachable!(),
     }
 
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Экспорт склейки отменён пользователем");
+    }
+
     crate::io::atomic_write::atomic_write_bytes(path, &encoded)?;
     Ok((stitched.width, stitched.height))
 }
 
 /// Мгновенно склеивает холст (или текущее выделение) в оригинальных пикселях `1:1`
 /// и копирует результат напрямую в системный буфер обмена Windows (`Ctrl+Shift+C`).
+#[allow(dead_code)]
 pub fn copy_stitched_to_clipboard_blocking(
     items: Vec<CanvasItem>,
     selected: HashSet<CanvasItemId>,
@@ -367,6 +416,29 @@ pub fn copy_stitched_to_clipboard_blocking(
     selected_annotations: HashSet<AnnotationId>,
     options: ExportOptions,
 ) -> anyhow::Result<(u32, u32)> {
+    copy_stitched_to_clipboard_with_progress_blocking(
+        items,
+        selected,
+        annotations,
+        selected_annotations,
+        options,
+        None,
+    )
+}
+
+/// Склеивает холст в оригинальных пикселях `1:1` с живым прогресс-баром и копирует в буфер обмена Windows.
+pub fn copy_stitched_to_clipboard_with_progress_blocking(
+    items: Vec<CanvasItem>,
+    selected: HashSet<CanvasItemId>,
+    annotations: Vec<AnnotationItem>,
+    selected_annotations: HashSet<AnnotationId>,
+    options: ExportOptions,
+    tracker: Option<&ImportProgressTracker>,
+) -> anyhow::Result<(u32, u32)> {
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Копирование склейки отменено пользователем");
+    }
+
     let mut clip_opts = options;
     clip_opts.format = ExportFormat::Png;
 
@@ -379,14 +451,23 @@ pub fn copy_stitched_to_clipboard_blocking(
     )
     .ok_or_else(|| anyhow::anyhow!("На холсте нет объектов для копирования"))?;
 
-    let stitched = render_stitched_rgba_blocking(
+    let stitched = render_stitched_rgba_with_progress_blocking(
         &plan,
         &items,
         &selected,
         &annotations,
         &selected_annotations,
         &clip_opts,
+        tracker,
     )?;
+
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Копирование склейки отменено пользователем");
+    }
+
+    if let Some(t) = tracker {
+        t.set_phase_title_only("Копирование в буфер обмена...");
+    }
 
     let mut clipboard = arboard::Clipboard::new()?;
     clipboard.set_image(arboard::ImageData {
@@ -398,8 +479,8 @@ pub fn copy_stitched_to_clipboard_blocking(
     Ok((stitched.width, stitched.height))
 }
 
-/// Главный растровый движок математически точной склейки `1:1`:
-/// декодирует полные оригиналы фото, применяет неразрушающие `Crop`/`Flip`/`Rotate` и сшивает их грань к грани без потерь.
+/// Главный растровый движок математически точной склейки `1:1` (обёртка без трекера прогресса).
+#[allow(dead_code)]
 pub fn render_stitched_rgba_blocking(
     plan: &ExportPlan,
     items: &[CanvasItem],
@@ -407,6 +488,28 @@ pub fn render_stitched_rgba_blocking(
     annotations: &[AnnotationItem],
     selected_annotations: &HashSet<AnnotationId>,
     options: &ExportOptions,
+) -> anyhow::Result<RgbaBitmap> {
+    render_stitched_rgba_with_progress_blocking(
+        plan,
+        items,
+        selected,
+        annotations,
+        selected_annotations,
+        options,
+        None,
+    )
+}
+
+/// Главный растровый движок математически точной склейки `1:1` с прогрессом по каждой карточке и отменой.
+#[allow(clippy::too_many_arguments)]
+pub fn render_stitched_rgba_with_progress_blocking(
+    plan: &ExportPlan,
+    items: &[CanvasItem],
+    selected: &HashSet<CanvasItemId>,
+    annotations: &[AnnotationItem],
+    selected_annotations: &HashSet<AnnotationId>,
+    options: &ExportOptions,
+    tracker: Option<&ImportProgressTracker>,
 ) -> anyhow::Result<RgbaBitmap> {
     let (out_w, out_h) = plan.output_dims;
     let total_bytes = (out_w as usize)
@@ -431,7 +534,15 @@ pub fn render_stitched_rgba_blocking(
         .collect();
     ordered_items.sort_by_key(|it| it.z_index);
 
+    if let Some(t) = tracker {
+        t.set_phase("Склейка фото (1:1)", ordered_items.len());
+    }
+
     for item in ordered_items {
+        if tracker.map_or(false, |t| t.is_cancelled()) {
+            anyhow::bail!("Экспорт склейки отменён пользователем");
+        }
+
         // Вычисляем пиксельные края через единую сетку округления от `plan.world_min`,
         // чтобы две примагниченные грани (`pos1.x + size1.x == pos2.x`) давали строго `x1 == x0` без щели в 1 px!
         let x0 = ((item.position.x - plan.world_min.x) * plan.effective_scale).round() as i64;
@@ -477,6 +588,14 @@ pub fn render_stitched_rgba_blocking(
             x0 as i32,
             y0 as i32,
         );
+
+        if let Some(t) = tracker {
+            t.inc();
+        }
+    }
+
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Экспорт склейки отменён пользователем");
     }
 
     // Отрисовка векторного слоя пометок Miro поверх склейки через `resvg` (с системными шрифтами Windows)
@@ -598,6 +717,7 @@ fn composite_patch_over(
 /// Строит гибридный `SVG`-документ:
 /// фотографии встраиваются в полном разрешении `1:1` как lossless PNG (`data:image/png;base64,...`),
 /// а все стикеры, стрелки, подписи, фигуры и штрихи маркера сохраняются чистыми векторными тегами SVG!
+#[allow(dead_code)]
 fn build_hybrid_svg_document(
     plan: &ExportPlan,
     items: &[CanvasItem],
@@ -605,6 +725,27 @@ fn build_hybrid_svg_document(
     annotations: &[AnnotationItem],
     selected_annotations: &HashSet<AnnotationId>,
     options: &ExportOptions,
+) -> anyhow::Result<String> {
+    build_hybrid_svg_document_with_progress(
+        plan,
+        items,
+        selected,
+        annotations,
+        selected_annotations,
+        options,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hybrid_svg_document_with_progress(
+    plan: &ExportPlan,
+    items: &[CanvasItem],
+    selected: &HashSet<CanvasItemId>,
+    annotations: &[AnnotationItem],
+    selected_annotations: &HashSet<AnnotationId>,
+    options: &ExportOptions,
+    tracker: Option<&ImportProgressTracker>,
 ) -> anyhow::Result<String> {
     let (out_w, out_h) = plan.output_dims;
     let use_selection = options.scope == ExportScope::SelectedOnly
@@ -641,7 +782,14 @@ fn build_hybrid_svg_document(
         .collect();
     ordered_items.sort_by_key(|it| it.z_index);
 
+    if let Some(t) = tracker {
+        t.set_phase("Экспорт SVG (1:1)", ordered_items.len());
+    }
+
     for item in ordered_items {
+        if tracker.map_or(false, |t| t.is_cancelled()) {
+            anyhow::bail!("Экспорт склейки отменён пользователем");
+        }
         let x0 = ((item.position.x - plan.world_min.x) * plan.effective_scale).round();
         let y0 = ((item.position.y - plan.world_min.y) * plan.effective_scale).round();
         let x1 = ((item.position.x + item.size.x - plan.world_min.x) * plan.effective_scale).round();
@@ -676,6 +824,9 @@ fn build_hybrid_svg_document(
             h = h,
             b64 = b64
         );
+        if let Some(t) = tracker {
+            t.inc();
+        }
     }
 
     if options.include_annotations {
@@ -1317,5 +1468,68 @@ mod tests {
         assert!(svg.contains("Крупный"));
         assert!(svg.contains("заголовок"));
         assert!(svg.contains("заметки"));
+    }
+
+    #[test]
+    fn test_stitch_export_progress_and_cancel_preserves_existing_file() {
+        let out_path = std::env::temp_dir().join(format!(
+            "refloupe_stitch_cancel_test_{}.png",
+            std::process::id()
+        ));
+        let sentinel = b"PREVIOUS_STITCH_FILE";
+        std::fs::write(&out_path, sentinel).unwrap();
+
+        let bmp = RgbaBitmap {
+            width: 32,
+            height: 32,
+            rgba: [200u8, 100, 50, 255].repeat(32 * 32),
+        };
+        let mut lod = crate::io::formats::build_lod_pyramid(&bmp);
+        lod.in_memory_original = Some(Arc::new(bmp));
+        let item = CanvasItem::new(
+            1,
+            MediaSource::Clipboard {
+                id: 901,
+                label: "tile.png".to_string(),
+            },
+            Vec2::ZERO,
+            Vec2::new(32.0, 32.0),
+            (32, 32),
+            4096,
+            1,
+            Arc::new(lod),
+        );
+
+        let tracker = ImportProgressTracker::new("Склейка");
+        tracker.cancel();
+        let res = export_scene_to_file_with_progress_blocking(
+            &out_path,
+            vec![item.clone()],
+            HashSet::new(),
+            Vec::new(),
+            HashSet::new(),
+            ExportOptions::default(),
+            Some(&tracker),
+        );
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&out_path).unwrap(), sentinel);
+
+        let ok_tracker = ImportProgressTracker::new("Склейка");
+        let dims = export_scene_to_file_with_progress_blocking(
+            &out_path,
+            vec![item],
+            HashSet::new(),
+            Vec::new(),
+            HashSet::new(),
+            ExportOptions::default(),
+            Some(&ok_tracker),
+        )
+        .unwrap();
+        assert_eq!(dims, (32, 32));
+        let (_, done, total) = ok_tracker.snapshot();
+        assert_eq!(done, 1);
+        assert_eq!(total, 1);
+
+        let _ = std::fs::remove_file(&out_path);
     }
 }

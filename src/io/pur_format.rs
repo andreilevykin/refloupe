@@ -1656,14 +1656,62 @@ fn load_pur2_sqlite_scene_streaming(
     })
 }
 
-/// Экспортирует текущую сцену холста в файл `.pur` (со встроенными PNG-оригиналами, координатами и трансформациями).
+/// Экспортирует текущую сцену холста в файл `.pur` (обёртка без трекера прогресса).
 pub fn export_legacy_pur_blocking(
     dest_path: &Path,
     items: Vec<CanvasItem>,
     camera_offset: Vec2,
     camera_zoom: f32,
 ) -> anyhow::Result<u64> {
-    let mut out = Vec::with_capacity(items.len() * 64 * 1024 + 128);
+    export_legacy_pur_with_progress_blocking(dest_path, items, camera_offset, camera_zoom, None)
+}
+
+/// Многопоточно экспортирует текущую сцену холста в файл `.pur` с живым прогресс-баром и безопасной отменой.
+pub fn export_legacy_pur_with_progress_blocking(
+    dest_path: &Path,
+    items: Vec<CanvasItem>,
+    camera_offset: Vec2,
+    camera_zoom: f32,
+    tracker: Option<&ImportProgressTracker>,
+) -> anyhow::Result<u64> {
+    crate::io::atomic_write::ensure_not_in_sources(items.iter().map(|i| &i.source), dest_path)?;
+
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Экспорт в .pur отменён пользователем");
+    }
+
+    if let Some(t) = tracker {
+        t.set_phase("Экспорт в .pur (Legacy)", items.len());
+    }
+
+    let encoded_payloads: Vec<anyhow::Result<Option<Vec<u8>>>> = items
+        .par_iter()
+        .map(|item| {
+            if tracker.map_or(false, |t| t.is_cancelled()) {
+                return Ok(None);
+            }
+            let png_payload = encode_item_as_png_bytes(item)?;
+            if let Some(t) = tracker {
+                t.inc();
+            }
+            Ok(Some(png_payload))
+        })
+        .collect();
+
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Экспорт в .pur отменён пользователем");
+    }
+
+    let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+    for res in encoded_payloads {
+        match res? {
+            Some(bytes) => payloads.push(bytes),
+            None => anyhow::bail!("Экспорт в .pur отменён пользователем"),
+        }
+    }
+
+    let total_payload_bytes: usize = payloads.iter().map(|p| p.len() + 96).sum();
+    let mut out = Vec::with_capacity(total_payload_bytes + 128);
 
     out.extend_from_slice(REFLOUPE_PUR_V1_MAGIC);
     out.extend_from_slice(&11u16.to_be_bytes());
@@ -1672,8 +1720,7 @@ pub fn export_legacy_pur_blocking(
     out.extend_from_slice(&camera_zoom.to_be_bytes());
     out.extend_from_slice(&(items.len() as u32).to_be_bytes());
 
-    for item in &items {
-        let png_payload = encode_item_as_png_bytes(item)?;
+    for (item, png_payload) in items.iter().zip(payloads.iter()) {
         let label_bytes = item.source.display_name().into_bytes();
 
         out.extend_from_slice(&item.id.to_be_bytes());
@@ -1695,10 +1742,13 @@ pub fn export_legacy_pur_blocking(
         out.extend_from_slice(&label_bytes);
 
         out.extend_from_slice(&(png_payload.len() as u32).to_be_bytes());
-        out.extend_from_slice(&png_payload);
+        out.extend_from_slice(png_payload);
     }
 
-    crate::io::atomic_write::ensure_not_in_sources(items.iter().map(|i| &i.source), dest_path)?;
+    if tracker.map_or(false, |t| t.is_cancelled()) {
+        anyhow::bail!("Экспорт в .pur отменён пользователем");
+    }
+
     crate::io::atomic_write::atomic_write_bytes(dest_path, &out)?;
     Ok(out.len() as u64)
 }

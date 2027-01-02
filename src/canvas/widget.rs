@@ -23,7 +23,7 @@ use crate::canvas::annotations::{
     DEFAULT_TEXT_FONT_SIZE,
 };
 use crate::canvas::camera::CanvasCamera;
-use crate::canvas::item::{CanvasItem, CanvasItemId};
+use crate::canvas::item::{CanvasGroupId, CanvasItem, CanvasItemId};
 use crate::canvas::snap::{EqualGapIndicator, SnapGuideKind, SnapGuideLine};
 use crate::canvas::tile_cache::{OverviewTileCache, OVERVIEW_TILE_VISIBLE_THRESHOLD};
 use crate::canvas::transform::{sanitize_crop_uv, snap_angle_degrees, MIN_CROP_SPAN_UV};
@@ -88,15 +88,45 @@ pub enum WheelGesture {
 
 const WHEEL_LINE_TO_PX: f32 = 48.0;
 
-/// Классифицирует прокрутку колеса мыши и жесты тачпада (как в базовой версии `v1.0.0`):
-/// - прокрутка на тачпаде (`Lines` и `Pixels`), щипок (`Ctrl + Wheel`) и колесо мыши по умолчанию
-///   сразу и плавно масштабируют в точку курсора (`Zoom`);
-/// - `Shift + прокрутка` двигает по горизонтали (`Pan X`);
-/// - `Alt + прокрутка` двигает по вертикали (`Pan Y`);
-/// - чисто горизонтальное отклонение колеса (`y == 0`, `x != 0`) двигает по горизонтали.
+/// Возвращает `true`, если событие прокрутки без `Ctrl` характерно для жеста тачпада двумя пальцами:
+/// пиксельный поток (`ScrollDelta::Pixels`), горизонтальный/диагональный вектор (`x != 0`)
+/// или дробный шаг `Windows Precision Touchpad` (`(y - y.round()).abs() > 1e-3`).
+pub fn is_likely_touchpad_scroll(delta: mouse::ScrollDelta, modifiers: Modifiers) -> bool {
+    if modifiers.control() {
+        return false;
+    }
+    match delta {
+        mouse::ScrollDelta::Pixels { x, y } => {
+            (x.is_finite() && x.abs() >= 1e-4) || (y.is_finite() && y.abs() >= 1e-4)
+        }
+        mouse::ScrollDelta::Lines { x, y } => {
+            let has_x = x.is_finite() && x.abs() >= 1e-4;
+            let frac_y = y.is_finite() && y.abs() >= 1e-5 && (y - y.round()).abs() > 1e-3;
+            has_x || frac_y
+        }
+    }
+}
+
+/// Классифицирует прокрутку колеса мыши и жесты тачпада (удобная обёртка без истории тачпада).
+#[allow(dead_code)]
 pub fn classify_wheel_gesture(
     delta: mouse::ScrollDelta,
     modifiers: Modifiers,
+) -> WheelGesture {
+    classify_wheel_gesture_with_touchpad_hint(delta, modifiers, false)
+}
+
+/// Классифицирует прокрутку колеса мыши и жесты тачпада с учётом активного жеста тачпада (`recent_touchpad_pan`):
+/// - щипок двумя пальцами на тачпаде (`Ctrl + прокрутка`) всегда плавно масштабирует в точку курсора (`Zoom`);
+/// - два пальца на тачпаде (`Pixels`, дробные `Lines` или 2D-вектор `x != 0`, а также продолжение активного жеста)
+///   двигают сцену во все стороны — вверх, вниз, влево и вправо (`Pan`);
+/// - дискретное физическое колесо мыши (целые щелчки `Lines { x: 0, y: ±1.. }` без активного жеста тачпада)
+///   плавно масштабирует в точку курсора (`Zoom`);
+/// - `Shift + колесо` двигает по горизонтали (`Pan X`), `Alt + колесо` — по вертикали (`Pan Y`).
+pub fn classify_wheel_gesture_with_touchpad_hint(
+    delta: mouse::ScrollDelta,
+    modifiers: Modifiers,
+    recent_touchpad_pan: bool,
 ) -> WheelGesture {
     if modifiers.control() {
         let steps = match delta {
@@ -159,31 +189,39 @@ pub fn classify_wheel_gesture(
     }
 
     match delta {
-        mouse::ScrollDelta::Lines { x, y } => {
-            if y.is_finite() && y.abs() >= 1e-5 {
-                WheelGesture::Zoom {
-                    steps: y.clamp(-6.0, 6.0),
-                }
-            } else if x.is_finite() && x.abs() >= 1e-4 {
-                WheelGesture::Pan {
-                    delta_screen: Vec2::new(x * WHEEL_LINE_TO_PX, 0.0),
-                }
-            } else {
+        mouse::ScrollDelta::Pixels { x, y } => {
+            let dx = if x.is_finite() { x } else { 0.0 };
+            let dy = if y.is_finite() { y } else { 0.0 };
+            if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
                 WheelGesture::Ignore
+            } else {
+                WheelGesture::Pan {
+                    delta_screen: Vec2::new(dx, dy),
+                }
             }
         }
-        mouse::ScrollDelta::Pixels { x, y } => {
-            if y.is_finite() && y.abs() >= 1e-4 {
-                let steps = y / WHEEL_LINE_TO_PX;
-                WheelGesture::Zoom {
-                    steps: steps.clamp(-6.0, 6.0),
-                }
-            } else if x.is_finite() && x.abs() >= 0.05 {
+        mouse::ScrollDelta::Lines { x, y } => {
+            let dx_lines = if x.is_finite() { x } else { 0.0 };
+            let dy_lines = if y.is_finite() { y } else { 0.0 };
+            if dx_lines.abs() < 1e-5 && dy_lines.abs() < 1e-5 {
+                return WheelGesture::Ignore;
+            }
+
+            let is_touchpad_pan = dx_lines.abs() >= 1e-4
+                || (dy_lines.abs() >= 1e-5 && (dy_lines - dy_lines.round()).abs() > 1e-3)
+                || recent_touchpad_pan;
+
+            if is_touchpad_pan {
                 WheelGesture::Pan {
-                    delta_screen: Vec2::new(x, 0.0),
+                    delta_screen: Vec2::new(
+                        dx_lines * WHEEL_LINE_TO_PX,
+                        dy_lines * WHEEL_LINE_TO_PX,
+                    ),
                 }
             } else {
-                WheelGesture::Ignore
+                WheelGesture::Zoom {
+                    steps: dy_lines.clamp(-6.0, 6.0),
+                }
             }
         }
     }
@@ -224,6 +262,14 @@ pub enum CanvasWidgetEvent {
     ResizeItem {
         id: CanvasItemId,
         new_pos: Vec2,
+        new_size: Vec2,
+        record_snapshot: bool,
+    },
+    ResizeGroup {
+        group_id: CanvasGroupId,
+        old_min: Vec2,
+        old_size: Vec2,
+        new_min: Vec2,
         new_size: Vec2,
         record_snapshot: bool,
     },
@@ -341,6 +387,16 @@ enum DragState {
         aspect: f32,
         snapshot_recorded: bool,
     },
+    ResizingGroup {
+        group_id: CanvasGroupId,
+        start_screen: Vec2,
+        corner: ResizeCorner,
+        anchor_world: Vec2,
+        orig_min: Vec2,
+        orig_size: Vec2,
+        aspect: f32,
+        snapshot_recorded: bool,
+    },
     ResizingAnnotation {
         ann_id: AnnotationId,
         start_screen: Vec2,
@@ -435,6 +491,7 @@ pub struct InfiniteCanvasWidget<'a, Message> {
     camera: &'a CanvasCamera,
     tile_cache: &'a OverviewTileCache,
     active_crop_id: Option<CanvasItemId>,
+    entered_group_id: Option<CanvasGroupId>,
     global_modifiers: Modifiers,
     map_msg: fn(CanvasWidgetEvent) -> Message,
 }
@@ -457,6 +514,7 @@ struct CanvasHudOverlayWidget<'a> {
     snap_guides: &'a [SnapGuideLine],
     gap_indicators: &'a [EqualGapIndicator],
     active_crop_id: Option<CanvasItemId>,
+    entered_group_id: Option<CanvasGroupId>,
 }
 
 impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
@@ -479,6 +537,7 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
         snap_guides: &'a [SnapGuideLine],
         gap_indicators: &'a [EqualGapIndicator],
         active_crop_id: Option<CanvasItemId>,
+        entered_group_id: Option<CanvasGroupId>,
         global_modifiers: Modifiers,
         map_msg: fn(CanvasWidgetEvent) -> Message,
     ) -> Element<'a, Message> {
@@ -495,6 +554,7 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
             camera,
             tile_cache,
             active_crop_id,
+            entered_group_id,
             global_modifiers,
             map_msg,
         })
@@ -517,6 +577,7 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
             snap_guides,
             gap_indicators,
             active_crop_id,
+            entered_group_id,
         })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -596,10 +657,56 @@ impl<'a, Message: 'a> InfiniteCanvasWidget<'a, Message> {
         }
     }
 
+    /// Если выделена ровно одна целая пользовательская группа (и мы не зашли внутрь неё двойным кликом),
+    /// возвращает `(group_id, world_min, world_max, member_count)` для единой рамки и пропорционального ресайза как 1 файла.
+    fn single_selected_group_bounds(&self) -> Option<(CanvasGroupId, Vec2, Vec2, usize)> {
+        compute_single_selected_group_bounds(
+            self.items,
+            self.selected,
+            self.selected_annotations,
+            self.active_crop_id,
+            self.entered_group_id,
+        )
+    }
+
+    fn hit_test_group_resize_handle(
+        &self,
+        screen_pt: Vec2,
+    ) -> Option<(CanvasGroupId, Vec2, Vec2, ResizeCorner)> {
+        let (gid, g_min, g_max, _) = self.single_selected_group_bounds()?;
+        let rect = self.camera.world_rect_to_screen(g_min, g_max - g_min);
+        if rect.width < 20.0 || rect.height < 20.0 {
+            return None;
+        }
+        let hit_radius = HANDLE_RADIUS_PX + 5.0;
+        let corners = [
+            (Vec2::new(rect.x, rect.y), ResizeCorner::TopLeft),
+            (
+                Vec2::new(rect.x + rect.width, rect.y),
+                ResizeCorner::TopRight,
+            ),
+            (
+                Vec2::new(rect.x, rect.y + rect.height),
+                ResizeCorner::BottomLeft,
+            ),
+            (
+                Vec2::new(rect.x + rect.width, rect.y + rect.height),
+                ResizeCorner::BottomRight,
+            ),
+        ];
+        for (cpos, corner) in corners {
+            if (screen_pt - cpos).length() <= hit_radius {
+                return Some((gid, g_min, g_max, corner));
+            }
+        }
+        None
+    }
+
     fn hit_test_resize_handle(&self, screen_pt: Vec2) -> Option<(&CanvasItem, ResizeCorner)> {
         if self.active_crop_id.is_some()
             || self.selected.is_empty()
             || self.selected.len() > MASS_SELECTION_GROUP_BOX_THRESHOLD
+            || self.single_selected_group_bounds().is_some()
         {
             return None;
         }
@@ -889,6 +996,30 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                             start_pointer_angle_deg: ptr_deg,
                             initial_item_deg: rot_item.rotation_deg,
                             last_raw_deg: rot_item.rotation_deg,
+                            snapshot_recorded: false,
+                        };
+                        return (canvas::event::Status::Captured, None);
+                    }
+
+                    // 2Б. Угловые маркеры ресайза выделенной группы (ведёт себя как 1 цельный файл)
+                    if let Some((gid, g_min, g_max, corner)) =
+                        self.hit_test_group_resize_handle(screen_vec)
+                    {
+                        let orig_size = (g_max - g_min).max(Vec2::splat(24.0));
+                        let anchor_world = match corner {
+                            ResizeCorner::TopLeft => g_max,
+                            ResizeCorner::TopRight => Vec2::new(g_min.x, g_max.y),
+                            ResizeCorner::BottomLeft => Vec2::new(g_max.x, g_min.y),
+                            ResizeCorner::BottomRight => g_min,
+                        };
+                        state.drag = DragState::ResizingGroup {
+                            group_id: gid,
+                            start_screen: screen_vec,
+                            corner,
+                            anchor_world,
+                            orig_min: g_min,
+                            orig_size,
+                            aspect: (orig_size.x / orig_size.y.max(1e-3)).clamp(0.05, 20.0),
                             snapshot_recorded: false,
                         };
                         return (canvas::event::Status::Captured, None);
@@ -1200,6 +1331,53 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                             let msg = (self.map_msg)(CanvasWidgetEvent::ResizeItem {
                                 id: *item_id,
                                 new_pos,
+                                new_size,
+                                record_snapshot: record_now,
+                            });
+                            (canvas::event::Status::Captured, Some(msg))
+                        }
+
+                        DragState::ResizingGroup {
+                            group_id,
+                            start_screen,
+                            corner,
+                            anchor_world,
+                            orig_min,
+                            orig_size,
+                            aspect,
+                            snapshot_recorded,
+                        } => {
+                            if !*snapshot_recorded
+                                && (screen_vec - *start_screen).length_squared() < 2.25
+                            {
+                                return (canvas::event::Status::Captured, None);
+                            }
+                            let record_now = !*snapshot_recorded;
+                            *snapshot_recorded = true;
+
+                            let curr_world = self.camera.screen_to_world(screen_vec);
+                            let raw_span =
+                                (curr_world - *anchor_world).abs().max(Vec2::splat(32.0));
+                            let new_w = raw_span.x.max(raw_span.y * *aspect).max(32.0);
+                            let new_h = (new_w / (*aspect).max(1e-3)).max(32.0);
+                            let new_size = Vec2::new(new_w, new_h);
+
+                            let new_min = match corner {
+                                ResizeCorner::TopLeft => *anchor_world - new_size,
+                                ResizeCorner::TopRight => {
+                                    Vec2::new(anchor_world.x, anchor_world.y - new_size.y)
+                                }
+                                ResizeCorner::BottomLeft => {
+                                    Vec2::new(anchor_world.x - new_size.x, anchor_world.y)
+                                }
+                                ResizeCorner::BottomRight => *anchor_world,
+                            };
+
+                            let msg = (self.map_msg)(CanvasWidgetEvent::ResizeGroup {
+                                group_id: *group_id,
+                                old_min: *orig_min,
+                                old_size: *orig_size,
+                                new_min,
                                 new_size,
                                 record_snapshot: record_now,
                             });
@@ -1893,6 +2071,7 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
             DragState::RightPressOrPan { dragged: false, .. } => mouse::Interaction::Idle,
             DragState::SelectingText { .. } => mouse::Interaction::Text,
             DragState::Resizing { .. }
+            | DragState::ResizingGroup { .. }
             | DragState::ResizingAnnotation { .. }
             | DragState::Cropping { .. } => mouse::Interaction::ResizingDiagonallyDown,
             DragState::DrawingArrow { .. }
@@ -1927,7 +2106,9 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                     if self.hit_test_rotation_knob(screen_vec).is_some() {
                         return mouse::Interaction::Grab;
                     }
-                    if self.hit_test_resize_handle(screen_vec).is_some() {
+                    if self.hit_test_group_resize_handle(screen_vec).is_some()
+                        || self.hit_test_resize_handle(screen_vec).is_some()
+                    {
                         return mouse::Interaction::ResizingDiagonallyDown;
                     }
                     let world_pt = self.camera.screen_to_world(screen_vec);
@@ -2151,11 +2332,96 @@ impl<'a, Message> canvas::Program<Message> for CanvasHudOverlayWidget<'a> {
             }
         }
 
+        // 5Б. Внешняя рамка активной группы, внутрь которой пользователь зашёл двойным кликом (логика Draw.io)
+        if let Some(entered_gid) = self.entered_group_id {
+            if let Some((g_min, g_max, count)) = compute_group_aabb(self.items, entered_gid) {
+                let grect = self.camera.world_rect_to_screen(g_min, g_max - g_min);
+                let pad = 6.0f32;
+                let gx = (grect.x - pad).max(-4.0);
+                let gy = (grect.y - pad).max(-4.0);
+                let gx2 = (grect.x + grect.width + pad).min(bounds.width + 4.0);
+                let gy2 = (grect.y + grect.height + pad).min(bounds.height + 4.0);
+                if gx2 > gx + 4.0 && gy2 > gy + 4.0 {
+                    let outer_path = Path::rectangle(
+                        Point::new(gx, gy),
+                        Size::new(gx2 - gx, gy2 - gy),
+                    );
+                    frame.fill(&outer_path, Color::from_rgba(0.55, 0.36, 0.96, 0.05));
+                    frame.stroke(
+                        &outer_path,
+                        Stroke::default()
+                            .with_color(Color::from_rgba(0.55, 0.36, 0.96, 0.85))
+                            .with_width(1.8),
+                    );
+                    let badge_y = (gy - 22.0).max(4.0);
+                    let badge_text = format!("Внутри группы ({}) · Esc — выйти", count);
+                    let badge_w = (badge_text.chars().count() as f32 * 6.5 + 14.0).min(240.0);
+                    let badge_rect = Path::rectangle(
+                        Point::new(gx, badge_y),
+                        Size::new(badge_w, 19.0),
+                    );
+                    frame.fill(&badge_rect, Color::from_rgba(0.24, 0.17, 0.42, 0.92));
+                    frame.fill_text(Text {
+                        content: badge_text,
+                        position: Point::new(gx + 7.0, badge_y + 3.0),
+                        color: Color::WHITE,
+                        size: 11.0.into(),
+                        ..Text::default()
+                    });
+                }
+            }
+        }
+
         // 6. Синие рамки выделения и угловые маркеры ресайза фотографий (СТРОГО ПОВЕРХ ВСЕХ ФОТО!)
-        // При массовом выделении (`Ctrl+A` на > 150 фото) рисуем одну общую рамку группы как в PureRef,
-        // не перегружая видеокарту тысячами мелких векторных путей и угловых точек.
+        // - Если выделена ровно 1 целая группа (1 клик) — рисуем ЕДИНУЮ рамку с 4 угловыми точками и бейджем «Группа · N» (как 1 файл).
+        // - При массовом выделении (`Ctrl+A` на > 150 фото) рисуем одну общую рамку как в PureRef.
         if self.active_crop_id.is_none() && !self.selected.is_empty() {
-            if self.selected.len() > MASS_SELECTION_GROUP_BOX_THRESHOLD {
+            if let Some((_gid, g_min, g_max, count)) = compute_single_selected_group_bounds(
+                self.items,
+                self.selected,
+                self.selected_annotations,
+                self.active_crop_id,
+                self.entered_group_id,
+            ) {
+                let grect = self.camera.world_rect_to_screen(g_min, g_max - g_min);
+                if grect.width >= 2.0 && grect.height >= 2.0 {
+                    let group_box = Path::rectangle(
+                        Point::new(grect.x, grect.y),
+                        Size::new(grect.width, grect.height),
+                    );
+                    frame.fill(&group_box, Color::from_rgba(0.298, 0.545, 0.961, 0.06));
+                    frame.stroke(
+                        &group_box,
+                        Stroke::default().with_color(ACCENT_PRIMARY).with_width(2.2),
+                    );
+                    if grect.width >= 24.0 && grect.height >= 24.0 {
+                        let corners = [
+                            Point::new(grect.x, grect.y),
+                            Point::new(grect.x + grect.width, grect.y),
+                            Point::new(grect.x, grect.y + grect.height),
+                            Point::new(grect.x + grect.width, grect.y + grect.height),
+                        ];
+                        for c in corners {
+                            draw_resize_dot(&mut frame, c);
+                        }
+                    }
+                    let badge_y = (grect.y - 22.0).max(4.0);
+                    let badge_text = format!("Группа · {} (2× клик — внутрь)", count);
+                    let badge_w = (badge_text.chars().count() as f32 * 6.4 + 14.0).min(230.0);
+                    let badge_rect = Path::rectangle(
+                        Point::new(grect.x.max(4.0), badge_y),
+                        Size::new(badge_w, 19.0),
+                    );
+                    frame.fill(&badge_rect, Color::from_rgba(0.10, 0.24, 0.48, 0.92));
+                    frame.fill_text(Text {
+                        content: badge_text,
+                        position: Point::new(grect.x.max(4.0) + 7.0, badge_y + 3.0),
+                        color: Color::WHITE,
+                        size: 11.0.into(),
+                        ..Text::default()
+                    });
+                }
+            } else if self.selected.len() > MASS_SELECTION_GROUP_BOX_THRESHOLD {
                 let mut g_min = Vec2::splat(f32::INFINITY);
                 let mut g_max = Vec2::splat(f32::NEG_INFINITY);
                 let mut any = false;
@@ -3079,29 +3345,108 @@ fn draw_subtle_dot_grid(frame: &mut Frame, size: Size, camera: &CanvasCamera, is
     }
 }
 
+
+fn compute_group_aabb(items: &[CanvasItem], gid: CanvasGroupId) -> Option<(Vec2, Vec2, usize)> {
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    let mut count = 0usize;
+    for item in items {
+        if item.group_id == Some(gid) {
+            let (imin, imax) = item.aabb();
+            min = min.min(imin);
+            max = max.max(imax);
+            count += 1;
+        }
+    }
+    (count >= 2).then_some((min, max, count))
+}
+
+fn compute_single_selected_group_bounds(
+    items: &[CanvasItem],
+    selected: &HashSet<CanvasItemId>,
+    selected_annotations: &HashSet<AnnotationId>,
+    active_crop_id: Option<CanvasItemId>,
+    entered_group_id: Option<CanvasGroupId>,
+) -> Option<(CanvasGroupId, Vec2, Vec2, usize)> {
+    if active_crop_id.is_some() || selected.len() < 2 || !selected_annotations.is_empty() {
+        return None;
+    }
+
+    let mut candidate_gid: Option<CanvasGroupId> = None;
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    let mut selected_in_group = 0usize;
+
+    for item in items {
+        if !selected.contains(&item.id) {
+            continue;
+        }
+        let gid = item.group_id?;
+        if let Some(prev) = candidate_gid {
+            if prev != gid {
+                return None;
+            }
+        } else {
+            candidate_gid = Some(gid);
+        }
+        let (imin, imax) = item.aabb();
+        min = min.min(imin);
+        max = max.max(imax);
+        selected_in_group += 1;
+    }
+
+    let gid = candidate_gid?;
+    if entered_group_id == Some(gid) || selected_in_group < 2 {
+        return None;
+    }
+
+    let total_in_group = items.iter().filter(|it| it.group_id == Some(gid)).count();
+    if total_in_group != selected_in_group {
+        return None;
+    }
+
+    Some((gid, min, max, selected_in_group))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_touchpad_and_mouse_wheel_gesture_classification() {
-        // 1. Пиксельная прокрутка тачпада (Pixels) -> плавный зум в курсор (как в v1.0.0)
+        // 1. Пиксельная прокрутка тачпада (Pixels) -> 2D-перемещение (вверх/вниз и влево/вправо)
         let pixel_scroll = mouse::ScrollDelta::Pixels { x: -4.0, y: 24.0 };
+        assert!(is_likely_touchpad_scroll(pixel_scroll, Modifiers::empty()));
         assert_eq!(
             classify_wheel_gesture(pixel_scroll, Modifiers::empty()),
-            WheelGesture::Zoom { steps: 0.5 }
+            WheelGesture::Pan {
+                delta_screen: Vec2::new(-4.0, 24.0)
+            }
         );
 
-        // 2. Дробные шаги Windows Precision Touchpad (даже с лёгким боковым смещением пальца) -> плавный зум
-        let win_tp_fractional = mouse::ScrollDelta::Lines { x: 0.04, y: 0.35 };
+        // 2. Дробные шаги Windows Precision Touchpad вверх/вниз -> перемещение (не зум!)
+        let win_tp_vertical = mouse::ScrollDelta::Lines { x: 0.0, y: 0.35 };
+        assert!(is_likely_touchpad_scroll(win_tp_vertical, Modifiers::empty()));
         assert_eq!(
-            classify_wheel_gesture(win_tp_fractional, Modifiers::empty()),
-            WheelGesture::Zoom { steps: 0.35 }
+            classify_wheel_gesture(win_tp_vertical, Modifiers::empty()),
+            WheelGesture::Pan {
+                delta_screen: Vec2::new(0.0, 0.35 * WHEEL_LINE_TO_PX)
+            }
         );
 
-        // 3. Щипок на тачпаде (Ctrl + Wheel) -> плавный зум
+        // 3. Целое значение `1.0` посреди активного быстрого свайпа тачпадом остаётся перемещением (без рывка зума)
+        let fast_tp_tick = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
         assert_eq!(
-            classify_wheel_gesture(win_tp_fractional, Modifiers::CTRL),
+            classify_wheel_gesture_with_touchpad_hint(fast_tp_tick, Modifiers::empty(), true),
+            WheelGesture::Pan {
+                delta_screen: Vec2::new(0.0, WHEEL_LINE_TO_PX)
+            }
+        );
+
+        // 4. Щипок на тачпаде (Ctrl + Wheel) -> плавный зум (даже если только что двигали двумя пальцами)
+        assert!(!is_likely_touchpad_scroll(win_tp_vertical, Modifiers::CTRL));
+        assert_eq!(
+            classify_wheel_gesture_with_touchpad_hint(win_tp_vertical, Modifiers::CTRL, true),
             WheelGesture::Zoom { steps: 0.35 }
         );
         assert_eq!(
@@ -3112,14 +3457,15 @@ mod tests {
             WheelGesture::Zoom { steps: -1.0 }
         );
 
-        // 4. Дискретное колесо мыши -> зум без искусственного занижения
+        // 5. Дискретное колесо мыши (без активного жеста тачпада) -> зум в курсор
         let mouse_wheel = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        assert!(!is_likely_touchpad_scroll(mouse_wheel, Modifiers::empty()));
         assert_eq!(
             classify_wheel_gesture(mouse_wheel, Modifiers::empty()),
             WheelGesture::Zoom { steps: 1.0 }
         );
 
-        // 5. Shift + прокрутка -> горизонтальный сдвиг, Alt + прокрутка -> вертикальный сдвиг
+        // 6. Shift + прокрутка -> горизонтальный сдвиг, Alt + прокрутка -> вертикальный сдвиг
         assert_eq!(
             classify_wheel_gesture(mouse_wheel, Modifiers::SHIFT),
             WheelGesture::Pan {
@@ -3133,7 +3479,7 @@ mod tests {
             }
         );
 
-        // 6. Чисто горизонтальное отклонение колеса (y == 0, x != 0) -> горизонтальный сдвиг
+        // 7. Чисто горизонтальное отклонение колеса (y == 0, x != 0) -> горизонтальный сдвиг
         assert_eq!(
             classify_wheel_gesture(mouse::ScrollDelta::Lines { x: -1.0, y: 0.0 }, Modifiers::empty()),
             WheelGesture::Pan {
@@ -3141,10 +3487,10 @@ mod tests {
             }
         );
 
-        // 7. Сверхмалые дробные микро-шаги Windows Precision Touchpad не отбрасываются
+        // 8. Сверхмалые дробные микро-шаги тачпада не отбрасываются
         assert!(matches!(
             classify_wheel_gesture(mouse::ScrollDelta::Pixels { x: 0.0, y: 0.002 }, Modifiers::empty()),
-            WheelGesture::Zoom { steps } if steps > 0.0
+            WheelGesture::Pan { delta_screen } if delta_screen.y > 0.0
         ));
         assert!(matches!(
             classify_wheel_gesture(mouse::ScrollDelta::Lines { x: 0.0, y: -0.001 }, Modifiers::CTRL),

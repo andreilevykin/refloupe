@@ -112,6 +112,94 @@ impl Drop for Pur2SqliteBacking {
     }
 }
 
+/// Ленивый читатель оригиналов напрямую из пользовательского файла проекта `.rfb` (SQLite) без загрузки гигабайтов в RAM.
+/// В отличие от `Pur2SqliteBacking`, НИКОГДА не удаляет файл проекта при `Drop`,
+/// а перед `Ctrl+S` поверх открытого `.rfb` безопасно закрывает пул подключений под write-блокировкой.
+pub struct RfbSqliteBacking {
+    path: PathBuf,
+    file_lock: RwLock<()>,
+    conn_pool: Mutex<Vec<Connection>>,
+}
+
+impl std::fmt::Debug for RfbSqliteBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RfbSqliteBacking")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl RfbSqliteBacking {
+    pub fn new(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            file_lock: RwLock::new(()),
+            conn_pool: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn checkout_connection(&self) -> anyhow::Result<Connection> {
+        if let Ok(mut pool) = self.conn_pool.lock() {
+            if let Some(conn) = pool.pop() {
+                return Ok(conn);
+            }
+        }
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(conn)
+    }
+
+    fn return_connection(&self, conn: Connection) {
+        if let Ok(mut pool) = self.conn_pool.lock() {
+            if pool.len() < 8 {
+                pool.push(conn);
+            }
+        }
+    }
+
+    fn close_pooled_connections(&self) {
+        if let Ok(mut pool) = self.conn_pool.lock() {
+            pool.clear();
+        }
+    }
+
+    /// Читает и распаковывает оригинальные байты ресурса `asset_key` напрямую из `.rfb` на диске.
+    pub fn read_unpacked_asset(&self, asset_key: &str, original_ext: &str) -> anyhow::Result<Vec<u8>> {
+        let _read_guard = self
+            .file_lock
+            .read()
+            .map_err(|_| anyhow::anyhow!("Блокировка доступа к файлу проекта .rfb"))?;
+        let conn = self.checkout_connection()?;
+        let row_res = (|| -> anyhow::Result<(String, Vec<u8>)> {
+            let mut stmt =
+                conn.prepare_cached("SELECT compression, blob_data FROM assets WHERE asset_key = ?1")?;
+            let (compression, blob_opt): (String, Option<Vec<u8>>) =
+                stmt.query_row([asset_key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let blob = blob_opt.ok_or_else(|| {
+                anyhow::anyhow!("Пустой BLOB ресурса '{}' в проекте .rfb", asset_key)
+            })?;
+            Ok((compression, blob))
+        })();
+        self.return_connection(conn);
+        let (compression, blob) = row_res?;
+        let unpacked =
+            crate::io::lossless_pack::unpack_lossless_asset(&compression, blob, original_ext)?;
+        Ok(unpacked.bytes)
+    }
+}
+
+impl Drop for RfbSqliteBacking {
+    fn drop(&mut self) {
+        self.close_pooled_connections();
+    }
+}
+
 /// Удаляет при запуске программы осиротевшие временные базы `refloupe_pur2_<other_pid>_*.sqlite`
 /// от предыдущих аварийно завершённых сеансов, не трогая файлы текущего процесса.
 pub fn cleanup_stale_pur2_temp_files() {
@@ -139,6 +227,11 @@ enum EmbeddedAssetBacking {
     Pur2Sqlite {
         db: Arc<Pur2SqliteBacking>,
         image_id: i64,
+    },
+    RfbSqlite {
+        db: Arc<RfbSqliteBacking>,
+        asset_key: String,
+        original_ext: String,
     },
 }
 
@@ -183,6 +276,101 @@ pub fn register_pur2_sqlite_asset(
     }
 }
 
+/// Регистрирует ленивую дисковую ссылку на ресурс внутри открытого `.rfb` проекта:
+/// не занимает RAM гигабайтами оригиналов, читает и распаковывает кадр с диска строго по запросу.
+pub fn register_rfb_sqlite_asset(
+    label: String,
+    effective_ext: String,
+    db: Arc<RfbSqliteBacking>,
+    asset_key: String,
+    original_ext: String,
+) -> MediaSource {
+    let id = NEXT_EMBEDDED_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut guard) = embedded_store().write() {
+        guard.insert(
+            id,
+            EmbeddedAssetBacking::RfbSqlite {
+                db,
+                asset_key,
+                original_ext,
+            },
+        );
+    }
+    MediaSource::Embedded {
+        id,
+        label,
+        ext: effective_ext.to_ascii_lowercase(),
+    }
+}
+
+/// Безопасно временно закрывает все открытые read-only подключения SQLite к `target_path`
+/// под эксклюзивной блокировкой на время атомарной замены файла `.rfb` (`Ctrl+S` на Windows).
+pub fn with_rfb_file_handles_released<T, F>(target_path: &Path, op: F) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<T>,
+{
+    let mut matching_dbs: Vec<Arc<RfbSqliteBacking>> = Vec::new();
+    let mut seen_ptrs: HashSet<usize> = HashSet::new();
+
+    if let Ok(guard) = embedded_store().read() {
+        for backing in guard.values() {
+            if let EmbeddedAssetBacking::RfbSqlite { db, .. } = backing {
+                if crate::io::atomic_write::paths_refer_to_same_file(db.path(), target_path) {
+                    let ptr = Arc::as_ptr(db) as usize;
+                    if seen_ptrs.insert(ptr) {
+                        matching_dbs.push(Arc::clone(db));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut write_guards = Vec::with_capacity(matching_dbs.len());
+    for db in &matching_dbs {
+        let g = db
+            .file_lock
+            .write()
+            .map_err(|_| anyhow::anyhow!("Блокировка освобождения файла .rfb"))?;
+        db.close_pooled_connections();
+        write_guards.push(g);
+    }
+
+    let result = op();
+    drop(write_guards);
+    result
+}
+
+/// После успешного пересохранения открытого `.rfb` (`Ctrl+S`) перепривязывает `RfbSqlite`-ссылки,
+/// указывавшие на `target_path`, к обновлённым `asset_key` в новой версии файла.
+pub fn rebind_rfb_embedded_assets(
+    target_path: &Path,
+    new_db: Arc<RfbSqliteBacking>,
+    rebind_map: &HashMap<u64, (String, String)>,
+) {
+    if rebind_map.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = embedded_store().write() {
+        for (&embedded_id, (new_asset_key, new_original_ext)) in rebind_map {
+            if let Some(entry) = guard.get_mut(&embedded_id) {
+                let points_to_target = match entry {
+                    EmbeddedAssetBacking::RfbSqlite { db, .. } => {
+                        crate::io::atomic_write::paths_refer_to_same_file(db.path(), target_path)
+                    }
+                    _ => false,
+                };
+                if points_to_target {
+                    *entry = EmbeddedAssetBacking::RfbSqlite {
+                        db: Arc::clone(&new_db),
+                        asset_key: new_asset_key.clone(),
+                        original_ext: new_original_ext.clone(),
+                    };
+                }
+            }
+        }
+    }
+}
+
 pub fn read_embedded_asset(id: u64) -> anyhow::Result<Arc<Vec<u8>>> {
     let backing = {
         let guard = embedded_store()
@@ -198,6 +386,14 @@ pub fn read_embedded_asset(id: u64) -> anyhow::Result<Arc<Vec<u8>>> {
         EmbeddedAssetBacking::Memory(bytes) => Ok(bytes),
         EmbeddedAssetBacking::Pur2Sqlite { db, image_id } => {
             let raw = db.read_image_blob(image_id)?;
+            Ok(Arc::new(raw))
+        }
+        EmbeddedAssetBacking::RfbSqlite {
+            db,
+            asset_key,
+            original_ext,
+        } => {
+            let raw = db.read_unpacked_asset(&asset_key, &original_ext)?;
             Ok(Arc::new(raw))
         }
     }
@@ -494,5 +690,61 @@ mod tests {
 
         // После освобождения последнего Arc временный файл SQLite автоматически удалён (даже на Windows!)
         assert!(!tmp_path.exists());
+    }
+
+    #[test]
+    fn test_rfb_sqlite_backing_reads_lazily_and_releases_handles_for_overwrite() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "refloupe_rfb_backing_unit_{}.rfb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_path);
+        {
+            let conn = Connection::open(&tmp_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE assets (asset_key TEXT PRIMARY KEY, compression TEXT NOT NULL, blob_data BLOB);
+                 INSERT INTO assets (asset_key, compression, blob_data) VALUES ('k1', 'none', X'89504E470D0A1A0A');",
+            )
+            .unwrap();
+        }
+
+        let db = RfbSqliteBacking::new(tmp_path.clone());
+        let src = register_rfb_sqlite_asset(
+            "test.png".to_string(),
+            "png".to_string(),
+            Arc::clone(&db),
+            "k1".to_string(),
+            "png".to_string(),
+        );
+        assert_eq!(src.read_bytes().unwrap().as_slice(), b"\x89PNG\r\n\x1a\n");
+
+        // Освобождение файловых дескрипторов позволяет атомарно заменить файл (и не удаляет сам .rfb при drop!)
+        let overwritten = with_rfb_file_handles_released(&tmp_path, || {
+            let tmp_guard = crate::io::atomic_write::TempSiblingPath::for_target(&tmp_path)?;
+            {
+                let conn = Connection::open(tmp_guard.path())?;
+                conn.execute_batch(
+                    "CREATE TABLE assets (asset_key TEXT PRIMARY KEY, compression TEXT NOT NULL, blob_data BLOB);
+                     INSERT INTO assets (asset_key, compression, blob_data) VALUES ('k2', 'none', X'FFD8FFE0');",
+                )?;
+            }
+            tmp_guard.commit()?;
+            Ok(true)
+        })
+        .unwrap();
+        assert!(overwritten);
+
+        let mut rebind = HashMap::new();
+        rebind.insert(
+            src.embedded_id().unwrap(),
+            ("k2".to_string(), "jpg".to_string()),
+        );
+        rebind_rfb_embedded_assets(&tmp_path, RfbSqliteBacking::new(tmp_path.clone()), &rebind);
+        assert_eq!(src.read_bytes().unwrap().as_slice(), &[0xFF, 0xD8, 0xFF, 0xE0]);
+
+        drop(db);
+        // Файл проекта .rfb остаётся на диске (в отличие от временного Pur2SqliteBacking)
+        assert!(tmp_path.exists());
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

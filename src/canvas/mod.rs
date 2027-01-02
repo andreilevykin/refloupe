@@ -33,11 +33,11 @@ use crate::canvas::annotations::{
 use crate::canvas::camera::CanvasCamera;
 use crate::canvas::history::HistoryStack;
 use crate::canvas::importer::PreparedCanvasAsset;
-use crate::canvas::item::{CanvasItem, CanvasItemId, LodUpgradeTarget};
+use crate::canvas::item::{CanvasGroupId, CanvasItem, CanvasItemId, LodUpgradeTarget};
 use crate::canvas::transform::TransformCacheKey;
 use crate::canvas::layout::{
-    apply_arrangement, compute_drop_grid_positions, initial_canvas_display_size, ArrangePreset,
-    DEFAULT_LAYOUT_GAP,
+    apply_arrangement, compute_grouped_drop_grid_local, initial_canvas_display_size,
+    source_group_key, ArrangePreset, DEFAULT_LAYOUT_GAP, GROUP_LAYOUT_GAP,
 };
 use crate::canvas::snap::{EqualGapIndicator, MagneticSnapIndex, SnapGuideLine};
 use crate::canvas::tile_cache::{OverviewTileCache, TileBakeJob, TileBakeResult};
@@ -152,14 +152,18 @@ pub struct CanvasWorkspace {
     pub active_snap_guides: Vec<SnapGuideLine>,
     pub active_gap_indicators: Vec<EqualGapIndicator>,
     pub active_crop_id: Option<CanvasItemId>,
+    /// Активная пользовательская группа, внутрь которой пользователь зашёл двойным кликом (логика Draw.io).
+    pub entered_group_id: Option<CanvasGroupId>,
 
     drag_snap_index: Option<MagneticSnapIndex>,
     drag_initial_positions: HashMap<CanvasItemId, Vec2>,
+    drag_initial_sizes: HashMap<CanvasItemId, Vec2>,
     drag_initial_annotations: Vec<AnnotationItem>,
     drag_initial_group_aabb: Option<(Vec2, Vec2)>,
     eraser_stroke_recorded: bool,
 
     next_id: CanvasItemId,
+    next_group_id: CanvasGroupId,
     next_annotation_id: AnnotationId,
     next_z: i64,
 }
@@ -205,12 +209,15 @@ impl CanvasWorkspace {
             active_snap_guides: Vec::new(),
             active_gap_indicators: Vec::new(),
             active_crop_id: None,
+            entered_group_id: None,
             drag_snap_index: None,
             drag_initial_positions: HashMap::new(),
+            drag_initial_sizes: HashMap::new(),
             drag_initial_annotations: Vec::new(),
             drag_initial_group_aabb: None,
             eraser_stroke_recorded: false,
             next_id: 1,
+            next_group_id: 1,
             next_annotation_id: 1,
             next_z: 1,
         }
@@ -320,6 +327,7 @@ impl CanvasWorkspace {
     pub fn apply_loaded_project(&mut self, scene: LoadedProjectScene, mark_as_dirty: bool) {
         self.commit_text_edit();
         self.active_crop_id = None;
+        self.entered_group_id = None;
         self.toolbar_drag_spawn = None;
         self.active_draft_preview = None;
         self.clear_active_drag_guides();
@@ -328,11 +336,18 @@ impl CanvasWorkspace {
         self.selected_annotations.clear();
 
         let max_item_id = scene.items.iter().map(|i| i.id).max().unwrap_or(0);
+        let max_group_id = scene
+            .items
+            .iter()
+            .filter_map(|i| i.group_id)
+            .max()
+            .unwrap_or(0);
         let max_ann_id = scene.annotations.iter().map(|a| a.id).max().unwrap_or(0);
         let max_img_z = scene.items.iter().map(|i| i.z_index).max().unwrap_or(0);
         let max_ann_z = scene.annotations.iter().map(|a| a.z_index).max().unwrap_or(0);
 
         self.next_id = max_item_id + 1;
+        self.next_group_id = max_group_id + 1;
         self.next_annotation_id = max_ann_id + 1;
         self.next_z = max_img_z.max(max_ann_z) + 1;
 
@@ -1317,20 +1332,30 @@ impl CanvasWorkspace {
             .map(|a| initial_canvas_display_size(a.original_dims.0, a.original_dims.1))
             .collect();
 
-        let drop_center = anchor_world.unwrap_or_else(|| {
-            if was_empty {
-                self.camera.viewport_center_world()
-            } else {
-                let (_, board_max) = self.world_bounds().unwrap_or((Vec2::ZERO, Vec2::ZERO));
-                let batch_half_w = sizes.iter().map(|s| s.x).fold(0.0f32, f32::max);
-                Vec2::new(
-                    board_max.x + DEFAULT_LAYOUT_GAP * 3.0 + batch_half_w,
-                    self.camera.viewport_center_world().y,
-                )
-            }
-        });
+        let group_keys: Vec<String> = assets.iter().map(|a| source_group_key(&a.source)).collect();
+        let (local_positions, batch_size) = compute_grouped_drop_grid_local(
+            &sizes,
+            &group_keys,
+            DEFAULT_LAYOUT_GAP,
+            GROUP_LAYOUT_GAP,
+        );
 
-        let positions = compute_drop_grid_positions(drop_center, &sizes, DEFAULT_LAYOUT_GAP);
+        let batch_offset = if let Some(anchor) = anchor_world {
+            anchor - batch_size * 0.5
+        } else if was_empty {
+            self.camera.viewport_center_world() - batch_size * 0.5
+        } else {
+            let (_, board_max) = self.world_bounds().unwrap_or((Vec2::ZERO, Vec2::ZERO));
+            Vec2::new(
+                board_max.x + GROUP_LAYOUT_GAP,
+                self.camera.viewport_center_world().y - batch_size.y * 0.5,
+            )
+        };
+
+        let positions: Vec<Vec2> = local_positions
+            .into_iter()
+            .map(|p| p + batch_offset)
+            .collect();
 
         self.selected.clear();
         self.selected_annotations.clear();
@@ -1382,6 +1407,7 @@ impl CanvasWorkspace {
         self.items.retain(|it| !self.selected.contains(&it.id));
         self.annotations
             .retain(|ann| !self.selected_annotations.contains(&ann.id));
+        self.cleanup_singleton_groups();
 
         bake_orphaned_arrow_endpoints(&mut self.annotations, &self.items);
 
@@ -1468,6 +1494,7 @@ impl CanvasWorkspace {
         let removed = remove_ids.len();
         self.items.retain(|it| !remove_ids.contains(&it.id));
         self.selected.retain(|id| !remove_ids.contains(id));
+        self.cleanup_singleton_groups();
         bake_orphaned_arrow_endpoints(&mut self.annotations, &self.items);
         self.dedup_registry = Arc::new(fresh_reg);
 
@@ -1533,6 +1560,150 @@ impl CanvasWorkspace {
         }
     }
 
+    /// Возвращает все `id` карточек, входящих в пользовательскую группу `gid`.
+    fn group_member_ids(&self, gid: CanvasGroupId) -> Vec<CanvasItemId> {
+        self.items
+            .iter()
+            .filter(|it| it.group_id == Some(gid))
+            .map(|it| it.id)
+            .collect()
+    }
+
+    /// Проверяет, можно ли сгруппировать текущее выделение:
+    /// нужно >= 2 карточек, причём они не должны уже все целиком принадлежать одной и той же группе.
+    pub fn can_group_selection(&self) -> bool {
+        if self.selected.len() < 2 {
+            return false;
+        }
+        let mut first_gid: Option<Option<CanvasGroupId>> = None;
+        for item in &self.items {
+            if !self.selected.contains(&item.id) {
+                continue;
+            }
+            match first_gid {
+                None => first_gid = Some(item.group_id),
+                Some(prev) => {
+                    if prev != item.group_id || prev.is_none() {
+                        return true;
+                    }
+                }
+            }
+        }
+        matches!(first_gid, Some(None))
+    }
+
+    /// Проверяет, есть ли среди выделенных карточек (или в текущей открытой группе) группа для разгруппировки.
+    pub fn can_ungroup_selection(&self) -> bool {
+        self.entered_group_id.is_some()
+            || self
+                .items
+                .iter()
+                .any(|it| self.selected.contains(&it.id) && it.group_id.is_some())
+    }
+
+    /// Объединяет выделенные карточки в единую пользовательскую группу (`Ctrl+G` / ПКМ -> «Сгруппировать»).
+    pub fn group_selected(&mut self) -> bool {
+        if !self.can_group_selection() {
+            return false;
+        }
+        self.commit_text_edit();
+        self.active_crop_id = None;
+        self.record_history();
+
+        let gid = self.next_group_id;
+        self.next_group_id += 1;
+
+        let mut count = 0usize;
+        for item in &mut self.items {
+            if self.selected.contains(&item.id) {
+                item.group_id = Some(gid);
+                count += 1;
+            }
+        }
+        self.entered_group_id = None;
+        self.cleanup_singleton_groups();
+
+        self.last_status = Some(format!(
+            "Сгруппировано фото: {} (1 клик — вся группа, 2 клика — внутрь группы)",
+            count
+        ));
+        true
+    }
+
+    /// Разбирает выделенную группу (или открытую двойным кликом группу) обратно на отдельные карточки (`Ctrl+Shift+G` / ПКМ).
+    pub fn ungroup_selected(&mut self) -> bool {
+        let mut target_groups: HashSet<CanvasGroupId> = self
+            .items
+            .iter()
+            .filter(|it| self.selected.contains(&it.id))
+            .filter_map(|it| it.group_id)
+            .collect();
+        if let Some(entered) = self.entered_group_id {
+            target_groups.insert(entered);
+        }
+        if target_groups.is_empty() {
+            return false;
+        }
+
+        self.commit_text_edit();
+        self.active_crop_id = None;
+        self.record_history();
+
+        let mut released = 0usize;
+        for item in &mut self.items {
+            if let Some(gid) = item.group_id {
+                if target_groups.contains(&gid) {
+                    item.group_id = None;
+                    released += 1;
+                }
+            }
+        }
+        self.entered_group_id = None;
+
+        self.last_status = Some(format!(
+            "Разгруппировано фото: {} (Ctrl+Z — вернуть группу)",
+            released
+        ));
+        true
+    }
+
+    /// Выходит из режима редактирования внутри группы (`Esc` или ПКМ -> «Выйти из группы»),
+    /// выделяя всю группу целиком как 1 объект.
+    pub fn exit_entered_group(&mut self) -> bool {
+        let Some(gid) = self.entered_group_id.take() else {
+            return false;
+        };
+        let members = self.group_member_ids(gid);
+        self.selected.clear();
+        self.selected_annotations.clear();
+        for id in members {
+            self.selected.insert(id);
+        }
+        true
+    }
+
+    /// Автоматически расформировывает вырожденные группы, в которых после удаления/перегруппировки осталось < 2 карточек.
+    fn cleanup_singleton_groups(&mut self) {
+        let mut counts: HashMap<CanvasGroupId, usize> = HashMap::new();
+        for item in &self.items {
+            if let Some(gid) = item.group_id {
+                *counts.entry(gid).or_insert(0) += 1;
+            }
+        }
+        for item in &mut self.items {
+            if let Some(gid) = item.group_id {
+                if counts.get(&gid).copied().unwrap_or(0) < 2 {
+                    item.group_id = None;
+                }
+            }
+        }
+        if let Some(entered) = self.entered_group_id {
+            if counts.get(&entered).copied().unwrap_or(0) < 2 {
+                self.entered_group_id = None;
+            }
+        }
+    }
+
     pub fn arrange(&mut self, preset: ArrangePreset) {
         if self.items.len() < 2 {
             return;
@@ -1553,6 +1724,7 @@ impl CanvasWorkspace {
             &self.dedup_registry,
         ) {
             self.active_crop_id = None;
+            self.entered_group_id = None;
             self.toolbar_drag_spawn = None;
             self.clear_active_drag_guides();
             self.items = snap.items;
@@ -1583,6 +1755,7 @@ impl CanvasWorkspace {
             &self.dedup_registry,
         ) {
             self.active_crop_id = None;
+            self.entered_group_id = None;
             self.toolbar_drag_spawn = None;
             self.clear_active_drag_guides();
             self.items = snap.items;
@@ -2083,14 +2256,45 @@ impl CanvasWorkspace {
                 if self.active_crop_id != Some(id) {
                     self.active_crop_id = None;
                 }
+                let clicked_group = self
+                    .items
+                    .iter()
+                    .find(|it| it.id == id)
+                    .and_then(|it| it.group_id);
+
+                // Если пользователь был внутри группы, но кликнул по карточке вне её — выходим из группы
+                if let Some(entered) = self.entered_group_id {
+                    if clicked_group != Some(entered) {
+                        self.entered_group_id = None;
+                    }
+                }
+
+                // Логика Draw.io:
+                // 1 клик по группе (когда не вошли внутрь неё) выбирает всю группу как 1 файл;
+                // внутри группы (после 2× клика) 1 клик выбирает только конкретную карточку.
+                let unit_ids: Vec<CanvasItemId> = match clicked_group {
+                    Some(gid) if self.entered_group_id != Some(gid) => self.group_member_ids(gid),
+                    _ => vec![id],
+                };
+
                 if additive {
-                    if !self.selected.remove(&id) {
-                        self.selected.insert(id);
+                    let all_already_selected =
+                        unit_ids.iter().all(|uid| self.selected.contains(uid));
+                    if all_already_selected {
+                        for uid in unit_ids {
+                            self.selected.remove(&uid);
+                        }
+                    } else {
+                        for uid in unit_ids {
+                            self.selected.insert(uid);
+                        }
                     }
                 } else {
                     self.selected.clear();
                     self.selected_annotations.clear();
-                    self.selected.insert(id);
+                    for uid in unit_ids {
+                        self.selected.insert(uid);
+                    }
                 }
                 false
             }
@@ -2099,6 +2303,7 @@ impl CanvasWorkspace {
                     self.commit_text_edit();
                 }
                 self.active_crop_id = None;
+                self.entered_group_id = None;
                 if additive {
                     if !self.selected_annotations.remove(&id) {
                         self.selected_annotations.insert(id);
@@ -2113,6 +2318,7 @@ impl CanvasWorkspace {
             CanvasWidgetEvent::ClearSelection => {
                 self.commit_text_edit();
                 self.active_crop_id = None;
+                self.entered_group_id = None;
                 self.selected.clear();
                 self.selected_annotations.clear();
                 false
@@ -2132,9 +2338,24 @@ impl CanvasWorkspace {
                     self.selected.clear();
                     self.selected_annotations.clear();
                 }
+                let mut touched_groups: HashSet<CanvasGroupId> = HashSet::new();
                 for item in &self.items {
                     if item.intersects_rect(world_min, world_max) {
                         self.selected.insert(item.id);
+                        if let Some(gid) = item.group_id {
+                            if self.entered_group_id != Some(gid) {
+                                touched_groups.insert(gid);
+                            }
+                        }
+                    }
+                }
+                if !touched_groups.is_empty() {
+                    for item in &self.items {
+                        if let Some(gid) = item.group_id {
+                            if touched_groups.contains(&gid) {
+                                self.selected.insert(item.id);
+                            }
+                        }
                     }
                 }
                 for ann in &self.annotations {
@@ -2220,6 +2441,49 @@ impl CanvasWorkspace {
                 }
                 if let Some(item) = self.items.iter_mut().find(|it| it.id == id) {
                     item.set_size_proportional(new_pos, new_size);
+                }
+                sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
+                true
+            }
+            CanvasWidgetEvent::ResizeGroup {
+                group_id,
+                old_min,
+                old_size,
+                new_min,
+                new_size,
+                record_snapshot,
+            } => {
+                if record_snapshot {
+                    self.commit_text_edit();
+                    self.record_history();
+                    self.drag_initial_positions = self
+                        .items
+                        .iter()
+                        .filter(|it| it.group_id == Some(group_id))
+                        .map(|it| (it.id, it.position))
+                        .collect();
+                    self.drag_initial_sizes = self
+                        .items
+                        .iter()
+                        .filter(|it| it.group_id == Some(group_id))
+                        .map(|it| (it.id, it.size))
+                        .collect();
+                }
+                let scale = (new_size.x / old_size.x.max(1e-3))
+                    .min(new_size.y / old_size.y.max(1e-3))
+                    .clamp(0.05, 50.0);
+                for item in &mut self.items {
+                    if item.group_id == Some(group_id) {
+                        if let (Some(&orig_pos), Some(&orig_sz)) = (
+                            self.drag_initial_positions.get(&item.id),
+                            self.drag_initial_sizes.get(&item.id),
+                        ) {
+                            let rel = orig_pos - old_min;
+                            let target_pos = new_min + rel * scale;
+                            let target_sz = (orig_sz * scale).max(Vec2::splat(16.0));
+                            item.set_size_proportional(target_pos, target_sz);
+                        }
+                    }
                 }
                 sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
                 true
@@ -2513,6 +2777,21 @@ impl CanvasWorkspace {
                 self.commit_text_edit();
                 self.active_crop_id = None;
                 if let Some(item) = self.items.iter().find(|it| it.id == id) {
+                    // Логика Draw.io: двойной клик по сгруппированной карточке входит внутрь группы
+                    // и выделяет эту карточку отдельно; повторный двойной клик уже внутри группы фокусирует камеру.
+                    if let Some(gid) = item.group_id {
+                        if self.entered_group_id != Some(gid) {
+                            self.entered_group_id = Some(gid);
+                            self.selected.clear();
+                            self.selected_annotations.clear();
+                            self.selected.insert(id);
+                            self.last_status = Some(
+                                "Внутри группы: фото редактируются по отдельности (Esc или клик мимо — выйти)"
+                                    .to_string(),
+                            );
+                            return false;
+                        }
+                    }
                     let (min, max) = item.aabb();
                     self.selected.clear();
                     self.selected_annotations.clear();
@@ -2524,6 +2803,7 @@ impl CanvasWorkspace {
             CanvasWidgetEvent::DoubleClickEmpty => {
                 self.commit_text_edit();
                 self.active_crop_id = None;
+                self.entered_group_id = None;
                 self.fit_all_or_selection(true);
                 true
             }
@@ -2556,23 +2836,40 @@ impl CanvasWorkspace {
             };
         }
 
-        if let Some(item_id) = self
+        if let Some((item_id, item_group)) = self
             .items
             .iter()
             .filter(|item| item.contains_point(world_pt))
             .max_by_key(|item| item.z_index)
-            .map(|item| item.id)
+            .map(|item| (item.id, item.group_id))
         {
+            if let Some(entered) = self.entered_group_id {
+                if item_group != Some(entered) {
+                    self.entered_group_id = None;
+                }
+            }
             if !self.selected.contains(&item_id) {
                 self.selected.clear();
                 self.selected_annotations.clear();
-                self.selected.insert(item_id);
+                match item_group {
+                    Some(gid) if self.entered_group_id != Some(gid) => {
+                        for uid in self.group_member_ids(gid) {
+                            self.selected.insert(uid);
+                        }
+                    }
+                    _ => {
+                        self.selected.insert(item_id);
+                    }
+                }
             }
             return ContextMenuTarget::CanvasImage {
                 item_id,
                 selected_photos: self.selected.len(),
                 has_transforms: self.selection_has_transforms(),
                 crop_active: self.active_crop_id == Some(item_id),
+                can_group: self.can_group_selection(),
+                can_ungroup: self.can_ungroup_selection(),
+                in_entered_group: self.entered_group_id.is_some(),
             };
         }
 
@@ -2609,6 +2906,7 @@ impl CanvasWorkspace {
             &self.active_snap_guides,
             &self.active_gap_indicators,
             self.active_crop_id,
+            self.entered_group_id,
             global_modifiers,
             map_canvas_event,
         );
@@ -3013,5 +3311,126 @@ mod step3_order_tests {
         ws.camera.zoom = 0.1;
         ws.evict_out_of_view_lod();
         assert!(ws.items[0].thumb_256.is_none());
+    }
+
+    #[test]
+    fn test_drawio_group_select_enter_resize_ungroup_and_undo() {
+        let mut ws = CanvasWorkspace::new();
+        let lod = Arc::new(crate::io::formats::build_placeholder_lod());
+
+        let make_it = |id: u64, x: f32| {
+            CanvasItem::new(
+                id,
+                MediaSource::DiskFile(PathBuf::from(format!("g_{}.png", id))),
+                Vec2::new(x, 100.0),
+                Vec2::new(100.0, 100.0),
+                (100, 100),
+                1000,
+                id as i64,
+                Arc::clone(&lod),
+            )
+        };
+        ws.items.push(make_it(1, 0.0));
+        ws.items.push(make_it(2, 120.0));
+        ws.items.push(make_it(3, 400.0));
+
+        // 1. Выделяем 1 и 2, группируем -> обе получают общий group_id
+        ws.selected.insert(1);
+        ws.selected.insert(2);
+        assert!(ws.can_group_selection());
+        assert!(ws.group_selected());
+        let gid = ws.items[0].group_id.unwrap();
+        assert_eq!(ws.items[1].group_id, Some(gid));
+        assert_eq!(ws.items[2].group_id, None);
+        assert!(!ws.can_group_selection());
+        assert!(ws.can_ungroup_selection());
+
+        // 2. 1 клик по карточке 1 выбирает ВСЮ группу (1 и 2 как 1 файл)
+        ws.apply_widget_event(CanvasWidgetEvent::ClearSelection);
+        assert!(ws.selected.is_empty());
+        ws.apply_widget_event(CanvasWidgetEvent::SelectSingle {
+            id: 1,
+            additive: false,
+        });
+        assert_eq!(ws.selected.len(), 2);
+        assert!(ws.selected.contains(&1) && ws.selected.contains(&2));
+        assert_eq!(ws.entered_group_id, None);
+
+        // 3. 2 клика по карточке 1 -> заходим ВНУТРЬ группы, выбрана только 1
+        ws.apply_widget_event(CanvasWidgetEvent::DoubleClickItem(1));
+        assert_eq!(ws.entered_group_id, Some(gid));
+        assert_eq!(ws.selected.len(), 1);
+        assert!(ws.selected.contains(&1));
+
+        // Внутри группы 1 клик по карточке 2 выбирает ТОЛЬКО карточку 2
+        ws.apply_widget_event(CanvasWidgetEvent::SelectSingle {
+            id: 2,
+            additive: false,
+        });
+        assert_eq!(ws.entered_group_id, Some(gid));
+        assert_eq!(ws.selected.len(), 1);
+        assert!(ws.selected.contains(&2));
+
+        // Клик по посторонней карточке 3 автоматически выходит из группы
+        ws.apply_widget_event(CanvasWidgetEvent::SelectSingle {
+            id: 3,
+            additive: false,
+        });
+        assert_eq!(ws.entered_group_id, None);
+        assert_eq!(ws.selected.len(), 1);
+        assert!(ws.selected.contains(&3));
+
+        // 4. Пропорциональный ресайз всей группы в 2× увеличивает и смещает оба элемента как 1 файл
+        ws.apply_widget_event(CanvasWidgetEvent::ResizeGroup {
+            group_id: gid,
+            old_min: Vec2::new(0.0, 100.0),
+            old_size: Vec2::new(220.0, 100.0),
+            new_min: Vec2::new(0.0, 100.0),
+            new_size: Vec2::new(440.0, 200.0),
+            record_snapshot: true,
+        });
+        assert!((ws.items[0].size.x - 200.0).abs() < 1e-2);
+        assert!((ws.items[1].position.x - 240.0).abs() < 1e-2);
+        assert!((ws.items[1].size.x - 200.0).abs() < 1e-2);
+
+        // 5. Разгруппировка снимает group_id, а Ctrl+Z возвращает группу обратно!
+        ws.apply_widget_event(CanvasWidgetEvent::SelectSingle {
+            id: 1,
+            additive: false,
+        });
+        assert!(ws.ungroup_selected());
+        assert_eq!(ws.items[0].group_id, None);
+        assert_eq!(ws.items[1].group_id, None);
+        assert!(ws.undo());
+        assert_eq!(ws.items[0].group_id, Some(gid));
+        assert_eq!(ws.items[1].group_id, Some(gid));
+    }
+
+    #[test]
+    fn test_deleting_member_dissolves_singleton_group() {
+        let mut ws = CanvasWorkspace::new();
+        let lod = Arc::new(crate::io::formats::build_placeholder_lod());
+        for id in 1..=2u64 {
+            ws.items.push(CanvasItem::new(
+                id,
+                MediaSource::DiskFile(PathBuf::from(format!("sg_{}.png", id))),
+                Vec2::new(id as f32 * 120.0, 0.0),
+                Vec2::new(100.0, 100.0),
+                (100, 100),
+                500,
+                id as i64,
+                Arc::clone(&lod),
+            ));
+        }
+        ws.selected.insert(1);
+        ws.selected.insert(2);
+        assert!(ws.group_selected());
+
+        // Входим в группу, удаляем карточку 1 -> оставшаяся одна карточка 2 автоматически очищает group_id
+        ws.apply_widget_event(CanvasWidgetEvent::DoubleClickItem(1));
+        assert_eq!(ws.delete_selected(), 1);
+        assert_eq!(ws.items.len(), 1);
+        assert_eq!(ws.items[0].group_id, None);
+        assert_eq!(ws.entered_group_id, None);
     }
 }

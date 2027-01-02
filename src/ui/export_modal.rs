@@ -71,6 +71,7 @@ pub enum ExportModalAction {
     ResetNativeResolution,
     CopyToClipboard,
     SaveToFile,
+    CancelStitchExport,
 
     // --- Вкладка 2: Пакетное приведение фото к 1 формату и сохранение в папку ---
     SetBatchScope(BatchExportScope),
@@ -104,7 +105,7 @@ pub fn view_export_modal<'a, Message: Clone + 'a>(
     plan: Option<ExportPlan>,
     selected_count: usize,
     total_annotations_on_board: usize,
-    is_exporting_stitch: bool,
+    stitch_tracker: Option<&'a ImportProgressTracker>,
     batch_ctx: BatchModalContext<'a>,
     is_light: bool,
     map_msg: fn(ExportModalAction) -> Message,
@@ -160,7 +161,7 @@ pub fn view_export_modal<'a, Message: Clone + 'a>(
             plan,
             selected_count,
             total_annotations_on_board,
-            is_exporting_stitch,
+            stitch_tracker,
             is_light,
             map_msg,
         ),
@@ -196,7 +197,7 @@ fn view_stitch_tab<'a, Message: Clone + 'a>(
     plan: Option<ExportPlan>,
     selected_count: usize,
     total_annotations_on_board: usize,
-    is_exporting: bool,
+    stitch_tracker: Option<&'a ImportProgressTracker>,
     is_light: bool,
     map_msg: fn(ExportModalAction) -> Message,
 ) -> Element<'a, Message> {
@@ -379,22 +380,62 @@ fn view_stitch_tab<'a, Message: Clone + 'a>(
         );
     }
 
-    let can_run = plan.is_some() && !is_exporting;
-    let clip_label = if is_exporting {
-        "Склейка..."
-    } else {
-        "В буфер (Ctrl+Shift+C)"
-    };
-    let save_label = if is_exporting {
-        "Сохранение..."
-    } else {
-        "Сохранить склейку..."
-    };
+    if let Some(tracker) = stitch_tracker {
+        let (phase, done, total) = tracker.snapshot();
+        let (frac, stats_text) = if total > 0 {
+            let f = (done as f32 / total as f32).clamp(0.0, 1.0);
+            let pct = (f * 100.0).round() as u32;
+            (f, format!("{} / {} ({}%)", done.min(total), total, pct))
+        } else {
+            (0.14, "Подготовка...".to_string())
+        };
+        let bar_w = 480.0f32;
+        let fill_w = (bar_w * frac).max(6.0).min(bar_w);
 
-    let mut clip_btn = button(text(clip_label).size(13))
+        let track = container(
+            container(Space::new(Length::Fixed(fill_w), Length::Fixed(8.0)))
+                .width(Length::Fixed(fill_w))
+                .height(Length::Fixed(8.0))
+                .style(progress_fill_container),
+        )
+        .width(Length::Fixed(bar_w))
+        .height(Length::Fixed(8.0))
+        .style(progress_track_container);
+
+        let cancel_btn = button(icon_with_text(
+            UiIcon::Close,
+            "Отменить склейку",
+            13,
+            12,
+            IconTone::AdaptivePrimary,
+            is_light,
+        ))
+        .padding([7, 13])
+        .style(dock_button(false))
+        .on_press(map_msg(ExportModalAction::CancelStitchExport));
+
+        return body
+            .push(
+                column![
+                    row![
+                        text(phase).size(12).style(primary_text),
+                        horizontal_space(),
+                        text(stats_text).size(12).style(primary_text),
+                    ]
+                    .align_y(Alignment::Center),
+                    track,
+                    row![horizontal_space(), cancel_btn],
+                ]
+                .spacing(8),
+            )
+            .into();
+    }
+
+    let can_run = plan.is_some();
+    let mut clip_btn = button(text("В буфер (Ctrl+Shift+C)").size(13))
         .padding([8, 13])
         .style(dock_button(false));
-    let mut save_btn = button(text(save_label).size(13))
+    let mut save_btn = button(text("Сохранить склейку...").size(13))
         .padding([8, 16])
         .style(dock_button(true));
 
