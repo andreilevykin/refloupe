@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,8 +24,9 @@ use crate::io::formats::{
     decode_for_canvas_lod, decode_static_image, LodPyramid, RgbaBitmap,
 };
 use crate::io::lossless_pack::{
-    encode_compact_lossless_preview, pack_lossless_bitmap, pack_lossless_bytes,
-    unpack_lossless_asset, LosslessPackOptions, COMP_NONE, COMP_WEBP_LOSSLESS,
+    encode_compact_lossless_preview, encode_fast_lossless_preview,
+    pack_lossless_bitmap_with_options, pack_lossless_bytes, unpack_lossless_asset,
+    LosslessPackOptions, COMP_NONE, COMP_WEBP_LOSSLESS,
 };
 use crate::io::source::{
     rebind_rfb_embedded_assets, register_embedded_asset, register_rfb_sqlite_asset,
@@ -35,6 +36,9 @@ use crate::io::source::{
 /// Порог числа уникальных ресурсов, сверх которого `.rfb` без сохранённых превью
 /// открывается мгновенно ленивыми заглушками (как `.pur` 2.x), без декодирования всей доски на старте.
 const LAZY_RFB_OPEN_THRESHOLD: usize = 64;
+/// Размер потоковой пачки уникальных ресурсов при сохранении `.rfb`:
+/// держит пиковую RAM в пределах нескольких десятков мегабайт даже на досках с 7 000+ фото.
+const RFB_SAVE_CHUNK_SIZE: usize = 64;
 
 /// Режим хранения графики внутри проекта `.rfb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -308,42 +312,15 @@ pub fn save_rfb_project_with_progress_blocking(
 
     if let Some(t) = tracker {
         let title = if storage_mode == ProjectStorageMode::EmbedAll {
-            "Lossless-упаковка фото"
+            if pack_opts.max_compression {
+                "Макс. сжатие и запись .rfb"
+            } else {
+                "Быстрое сохранение .rfb"
+            }
         } else {
-            "Подготовка ссылок проекта"
+            "Сохранение ссылок .rfb"
         };
         t.set_phase(title, unique_source_indices.len());
-    }
-
-    let prepared_unique: Vec<anyhow::Result<Option<SerializedAssetRecord>>> = unique_source_indices
-        .into_par_iter()
-        .map(|item_idx| {
-            if tracker.map_or(false, |t| t.is_cancelled()) {
-                return Ok(None);
-            }
-            let rec = serialize_item_asset(&items[item_idx], storage_mode, pack_opts)?;
-            if let Some(t) = tracker {
-                t.inc();
-            }
-            Ok(Some(rec))
-        })
-        .collect();
-
-    if tracker.map_or(false, |t| t.is_cancelled()) {
-        anyhow::bail!("Сохранение проекта отменено пользователем");
-    }
-
-    let mut serialized_slots: Vec<SerializedAssetRecord> =
-        Vec::with_capacity(prepared_unique.len());
-    for res in prepared_unique {
-        match res? {
-            Some(rec) => serialized_slots.push(rec),
-            None => anyhow::bail!("Сохранение проекта отменено пользователем"),
-        }
-    }
-
-    if let Some(t) = tracker {
-        t.set_phase("Запись файла .rfb...", items.len());
     }
 
     let tmp_guard = crate::io::atomic_write::TempSiblingPath::for_target(dest_path)?;
@@ -352,12 +329,17 @@ pub fn save_rfb_project_with_progress_blocking(
     let mut rebind_map: HashMap<u64, (String, String)> = HashMap::new();
 
     {
+        // Новый временный файл `.tmp` коммитится через `sync_all() + rename` в `TempSiblingPath`,
+        // поэтому `synchronous = OFF`, `locking_mode = EXCLUSIVE`, `temp_store = MEMORY` и кэш 32 МБ
+        // абсолютно безопасны и дают максимальную скорость записи в SQLite без лишних fsync на каждую страницу.
         let mut conn = Connection::open(tmp_guard.path())?;
         conn.execute_batch(
             "PRAGMA page_size = 16384;
-             PRAGMA auto_vacuum = FULL;
              PRAGMA journal_mode = OFF;
-             PRAGMA synchronous = NORMAL;
+             PRAGMA synchronous = OFF;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA cache_size = -32768;
              CREATE TABLE project_meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -427,74 +409,118 @@ pub fn save_rfb_project_with_progress_blocking(
             params![serde_json::to_string(&meta)?],
         )?;
 
-        let mut registered_assets: HashMap<String, bool> = HashMap::new();
+        // Потоковая упаковка и немедленная запись в SQLite пачками по `RFB_SAVE_CHUNK_SIZE` (64 фото):
+        // тяжёлые блобы сразу освобождаются из RAM после каждой пачки, не вызывая своппинг на Windows!
+        let mut slot_meta: Vec<(String, String, bool)> =
+            Vec::with_capacity(unique_source_indices.len());
+        let mut registered_assets: HashSet<String> =
+            HashSet::with_capacity(unique_source_indices.len());
 
-        for (item_idx, item) in items.iter().enumerate() {
-            if tracker.map_or(false, |t| t.is_cancelled()) {
-                drop(tx);
-                drop(conn);
-                anyhow::bail!("Сохранение проекта отменено пользователем");
-            }
+        {
+            let mut stmt_asset = tx.prepare(
+                "INSERT INTO assets (
+                    asset_key, source_kind, primary_path, secondary_entry,
+                    display_label, ext, orig_w, orig_h, raw_size, compression, blob_data, preview_blob
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            let mut stmt_preview = tx.prepare(
+                "INSERT OR REPLACE INTO asset_previews (asset_key, preview_blob) VALUES (?1, ?2)",
+            )?;
 
-            let prepared = &serialized_slots[item_slot_map[item_idx]];
-            let asset_key = prepared.asset_key.clone();
-
-            if let (Some(emb_id), Some(_)) = (item.source.embedded_id(), &prepared.blob_data) {
-                rebind_map.insert(emb_id, (asset_key.clone(), prepared.ext.clone()));
-            }
-
-            if !registered_assets.contains_key(&asset_key) {
-                if let Some(ref blob) = prepared.blob_data {
-                    raw_assets_bytes = raw_assets_bytes.saturating_add(prepared.raw_size);
-                    stored_assets_bytes = stored_assets_bytes.saturating_add(blob.len() as u64);
-                }
-                // Для `EmbedAll` (`blob_data IS NOT NULL`) пишем компактное 64px-превью в отдельную
-                // последовательную таблицу `asset_previews`, чтобы открытие `.rfb` никогда не трогало
-                // overflow-страницы тяжёлых `blob_data`. Для `LinkExternal` (`blob_data IS NULL`)
-                // дополнительно оставляем `assets.preview_blob` для обратной совместимости со старыми версиями.
-                let inline_preview = if prepared.blob_data.is_none() {
-                    prepared.preview_blob.as_deref()
-                } else {
-                    None
-                };
-
-                tx.execute(
-                    "INSERT INTO assets (
-                        asset_key, source_kind, primary_path, secondary_entry,
-                        display_label, ext, orig_w, orig_h, raw_size, compression, blob_data, preview_blob
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![
-                        asset_key,
-                        prepared.source_kind,
-                        prepared.primary_path,
-                        prepared.secondary_entry,
-                        prepared.display_label,
-                        prepared.ext,
-                        item.original_dims.0,
-                        item.original_dims.1,
-                        prepared.raw_size as i64,
-                        prepared.compression,
-                        prepared.blob_data.as_deref(),
-                        inline_preview,
-                    ],
-                )?;
-
-                if let Some(ref prev_bytes) = prepared.preview_blob {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO asset_previews (asset_key, preview_blob) VALUES (?1, ?2)",
-                        params![asset_key, prev_bytes.as_slice()],
-                    )?;
+            for chunk in unique_source_indices.chunks(RFB_SAVE_CHUNK_SIZE) {
+                if tracker.map_or(false, |t| t.is_cancelled()) {
+                    anyhow::bail!("Сохранение проекта отменено пользователем");
                 }
 
-                registered_assets.insert(asset_key.clone(), true);
-            }
+                let packed_chunk: Vec<anyhow::Result<Option<(usize, SerializedAssetRecord)>>> =
+                    chunk
+                        .par_iter()
+                        .map(|&item_idx| {
+                            if tracker.map_or(false, |t| t.is_cancelled()) {
+                                return Ok(None);
+                            }
+                            let rec = serialize_item_asset(&items[item_idx], storage_mode, pack_opts)?;
+                            if let Some(t) = tracker {
+                                t.inc();
+                            }
+                            Ok(Some((item_idx, rec)))
+                        })
+                        .collect();
 
-            tx.execute(
+                if tracker.map_or(false, |t| t.is_cancelled()) {
+                    anyhow::bail!("Сохранение проекта отменено пользователем");
+                }
+
+                for res in packed_chunk {
+                    let Some((item_idx, prepared)) = res? else {
+                        anyhow::bail!("Сохранение проекта отменено пользователем");
+                    };
+                    let item = &items[item_idx];
+                    let has_blob = prepared.blob_data.is_some();
+
+                    if registered_assets.insert(prepared.asset_key.clone()) {
+                        if let Some(ref blob) = prepared.blob_data {
+                            raw_assets_bytes = raw_assets_bytes.saturating_add(prepared.raw_size);
+                            stored_assets_bytes =
+                                stored_assets_bytes.saturating_add(blob.len() as u64);
+                        }
+                        // Для `EmbedAll` (`blob_data IS NOT NULL`) пишем компактное 64px-превью в отдельную
+                        // последовательную таблицу `asset_previews`, чтобы открытие `.rfb` никогда не трогало
+                        // overflow-страницы тяжёлых `blob_data`. Для `LinkExternal` (`blob_data IS NULL`)
+                        // дополнительно оставляем `assets.preview_blob` для обратной совместимости со старыми версиями.
+                        let inline_preview = if !has_blob {
+                            prepared.preview_blob.as_deref()
+                        } else {
+                            None
+                        };
+
+                        stmt_asset.execute(params![
+                            prepared.asset_key,
+                            prepared.source_kind,
+                            prepared.primary_path,
+                            prepared.secondary_entry,
+                            prepared.display_label,
+                            prepared.ext,
+                            item.original_dims.0,
+                            item.original_dims.1,
+                            prepared.raw_size as i64,
+                            prepared.compression,
+                            prepared.blob_data.as_deref(),
+                            inline_preview,
+                        ])?;
+
+                        if let Some(ref prev_bytes) = prepared.preview_blob {
+                            stmt_preview.execute(params![
+                                prepared.asset_key,
+                                prev_bytes.as_slice()
+                            ])?;
+                        }
+                    }
+
+                    slot_meta.push((prepared.asset_key, prepared.ext, has_blob));
+                }
+            }
+        }
+
+        if let Some(t) = tracker {
+            t.set_phase_title_only("Финализация файла .rfb...");
+        }
+
+        {
+            let mut stmt_item = tx.prepare(
                 "INSERT INTO canvas_items (
                     id, asset_key, pos_x, pos_y, size_w, size_h, uncropped_w, uncropped_h,
                     z_index, rotation_deg, flip_x, flip_y, crop_u0, crop_v0, crop_u1, crop_v1, group_id
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                params![
+            )?;
+
+            for (item_idx, item) in items.iter().enumerate() {
+                let (ref asset_key, ref ext, has_blob) = slot_meta[item_slot_map[item_idx]];
+                if let (Some(emb_id), true) = (item.source.embedded_id(), has_blob) {
+                    rebind_map.insert(emb_id, (asset_key.clone(), ext.clone()));
+                }
+
+                stmt_item.execute(params![
                     item.id as i64,
                     asset_key,
                     item.position.x,
@@ -512,21 +538,19 @@ pub fn save_rfb_project_with_progress_blocking(
                     item.crop_uv[2],
                     item.crop_uv[3],
                     item.group_id.map(|g| g as i64),
-                ],
-            )?;
-
-            if let Some(t) = tracker {
-                t.inc();
+                ])?;
             }
         }
 
-        for ann in &annotations {
-            let dto = annotation_to_dto(ann);
-            let json = serde_json::to_string(&dto)?;
-            tx.execute(
+        {
+            let mut stmt_ann = tx.prepare(
                 "INSERT INTO annotations (id, z_index, payload_json) VALUES (?1, ?2, ?3)",
-                params![ann.id as i64, ann.z_index, json],
             )?;
+            for ann in &annotations {
+                let dto = annotation_to_dto(ann);
+                let json = serde_json::to_string(&dto)?;
+                stmt_ann.execute(params![ann.id as i64, ann.z_index, json])?;
+            }
         }
 
         tx.commit()?;
@@ -1240,6 +1264,14 @@ fn decode_preview_blob_auto(bytes: &[u8]) -> Option<RgbaBitmap> {
     decode_static_image(ext, bytes).ok()
 }
 
+fn encode_rfb_preview(bmp: &RgbaBitmap, max_compression: bool) -> Option<Vec<u8>> {
+    if max_compression {
+        encode_compact_lossless_preview(bmp).ok()
+    } else {
+        encode_fast_lossless_preview(bmp).ok()
+    }
+}
+
 fn encode_bitmap_as_png(bmp: &RgbaBitmap) -> anyhow::Result<Vec<u8>> {
     let mut png_bytes = Vec::new();
     PngEncoder::new(&mut png_bytes).write_image(
@@ -1266,7 +1298,7 @@ fn serialize_item_asset(
         (MediaSource::DiskFile(p), ProjectStorageMode::LinkExternal) => {
             let key_raw = format!("link_disk:{}", p.to_string_lossy());
             let asset_key = blake3::hash(key_raw.as_bytes()).to_hex().to_string();
-            let preview_bytes = encode_compact_lossless_preview(&item.lod.thumb_bmp).ok();
+            let preview_bytes = encode_rfb_preview(&item.lod.thumb_bmp, pack_opts.max_compression);
             Ok(SerializedAssetRecord {
                 asset_key,
                 source_kind: "disk",
@@ -1284,7 +1316,7 @@ fn serialize_item_asset(
         (MediaSource::ArchiveEntry { archive, entry }, ProjectStorageMode::LinkExternal) => {
             let key_raw = format!("link_arc:{}::{}", archive.to_string_lossy(), entry);
             let asset_key = blake3::hash(key_raw.as_bytes()).to_hex().to_string();
-            let preview_bytes = encode_compact_lossless_preview(&item.lod.thumb_bmp).ok();
+            let preview_bytes = encode_rfb_preview(&item.lod.thumb_bmp, pack_opts.max_compression);
             Ok(SerializedAssetRecord {
                 asset_key,
                 source_kind: "archive",
@@ -1300,9 +1332,10 @@ fn serialize_item_asset(
         }
 
         (MediaSource::Clipboard { id, .. }, _) => {
-            let packed = pack_lossless_bitmap(item.best_in_memory_bitmap())?;
+            let packed =
+                pack_lossless_bitmap_with_options(item.best_in_memory_bitmap(), pack_opts.max_compression)?;
             let preview_bytes = (!item.lod.is_placeholder && item.lod.thumb_bmp.width > 1)
-                .then(|| encode_compact_lossless_preview(&item.lod.thumb_bmp).ok())
+                .then(|| encode_rfb_preview(&item.lod.thumb_bmp, pack_opts.max_compression))
                 .flatten();
             Ok(SerializedAssetRecord {
                 asset_key: format!("clipboard_asset_{}", id),
@@ -1337,7 +1370,7 @@ fn serialize_item_asset(
                     let asset_key = format!("blob:{}", hash);
                     let packed = pack_lossless_bytes(&raw_arc, &ext, pack_opts);
                     let preview_bytes = (!item.lod.is_placeholder && item.lod.thumb_bmp.width > 1)
-                        .then(|| encode_compact_lossless_preview(&item.lod.thumb_bmp).ok())
+                        .then(|| encode_rfb_preview(&item.lod.thumb_bmp, pack_opts.max_compression))
                         .flatten();
 
                     return Ok(SerializedAssetRecord {
@@ -1357,7 +1390,8 @@ fn serialize_item_asset(
 
             // Резервный путь при недоступном внешнем источнике во время EmbedAll:
             // сохраняем карточку с путём и компактным lossless-превью.
-            let packed_fb = pack_lossless_bitmap(item.best_in_memory_bitmap())?;
+            let packed_fb =
+                pack_lossless_bitmap_with_options(item.best_in_memory_bitmap(), pack_opts.max_compression)?;
             let hash = blake3::hash(&packed_fb.data).to_hex().to_string();
             if matches!(item.source, MediaSource::DiskFile(_) | MediaSource::ArchiveEntry { .. })
                 && item.missing_source
@@ -1848,6 +1882,7 @@ mod tests {
             false,
             LosslessPackOptions {
                 strip_metadata: true,
+                max_compression: false,
             },
         )
         .unwrap();
@@ -2015,6 +2050,73 @@ mod tests {
         // После пересохранения открытые карточки продолжают лениво читаться без ошибок!
         let bytes_after = loaded.items[0].source.read_bytes().unwrap();
         assert!(!bytes_after.is_empty());
+
+        let _ = std::fs::remove_file(&rfb_path);
+    }
+
+    #[test]
+    fn test_rfb_streaming_chunked_save_handles_multiple_chunks_and_duplicates() {
+        let rfb_path = std::env::temp_dir().join(format!(
+            "refloupe_stream_chunks_{}.rfb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&rfb_path);
+
+        // 135 карточек с 90 уникальными ресурсами -> 2 потоковых чанка (64 + 26) + 45 дублей
+        let mut unique_srcs = Vec::new();
+        let mut unique_lods = Vec::new();
+        for idx in 0..90u64 {
+            let color = [((idx * 5) & 255) as u8, ((idx * 11) & 255) as u8, 160, 255];
+            let bmp = RgbaBitmap {
+                width: 16,
+                height: 16,
+                rgba: color.repeat(16 * 16),
+            };
+            let png = encode_bitmap_as_png(&bmp).unwrap();
+            let src = register_embedded_asset(format!("chunk_{}.png", idx), "png".to_string(), png);
+            unique_srcs.push(src);
+            unique_lods.push(Arc::new(build_lod_pyramid(&bmp)));
+        }
+
+        let mut items = Vec::with_capacity(135);
+        for i in 0..135usize {
+            let u = i % 90;
+            items.push(CanvasItem::new(
+                (i + 1) as u64,
+                unique_srcs[u].clone(),
+                Vec2::new((i % 15) as f32 * 24.0, (i / 15) as f32 * 24.0),
+                Vec2::new(16.0, 16.0),
+                (16, 16),
+                512,
+                (i + 1) as i64,
+                Arc::clone(&unique_lods[u]),
+            ));
+        }
+
+        let tracker = ImportProgressTracker::new("Сохранение");
+        let summary = save_rfb_project_with_progress_blocking(
+            &rfb_path,
+            ProjectStorageMode::EmbedAll,
+            items,
+            Vec::new(),
+            Vec2::ZERO,
+            1.0,
+            DedupMode::ExactOnly,
+            true,
+            false,
+            LosslessPackOptions::default(),
+            Some(&tracker),
+        )
+        .unwrap();
+        assert!(summary.file_size_bytes > 1024);
+        let (_, done, total) = tracker.snapshot();
+        assert_eq!(done, 90);
+        assert_eq!(total, 90);
+
+        let loaded = load_rfb_project_blocking(&rfb_path, false).unwrap();
+        assert_eq!(loaded.items.len(), 135);
+        assert!(!loaded.items[0].source.read_bytes().unwrap().is_empty());
+        assert!(!loaded.items[134].source.read_bytes().unwrap().is_empty());
 
         let _ = std::fs::remove_file(&rfb_path);
     }

@@ -18,10 +18,97 @@ pub const INITIAL_MAX_DISPLAY_SIDE: f32 = 560.0;
 pub enum ArrangePreset {
     CompactGrid,
     GroupedBySource,
+    ColorGradient,
+    ColorClusters,
     HorizontalRow,
     VerticalColumn,
     MatchHeight,
     MatchWidth,
+}
+
+/// Метрики среднего цвета карточки для сортировки градиентом и разбивки на цветовые кучки.
+#[derive(Debug, Clone, Copy)]
+struct ItemColorMetrics {
+    is_placeholder: bool,
+    is_neutral: bool,
+    /// Оттенок в градусах `[0.0, 360.0)` по цветовому кругу.
+    hue_deg: f32,
+    /// Насыщенность `[0.0, 1.0]`.
+    sat: f32,
+    /// Перцептивная яркость (Rec. 709) `[0.0, 1.0]`.
+    luma: f32,
+}
+
+fn analyze_item_avg_color(item: &CanvasItem) -> ItemColorMetrics {
+    if item.lod.is_placeholder {
+        return ItemColorMetrics {
+            is_placeholder: true,
+            is_neutral: true,
+            hue_deg: 0.0,
+            sat: 0.0,
+            luma: 0.0,
+        };
+    }
+
+    let [r8, g8, b8] = item.lod.avg_rgb;
+    let r = r8 as f32 / 255.0;
+    let g = g8 as f32 / 255.0;
+    let b = b8 as f32 / 255.0;
+
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+
+    let val = max;
+    let sat = if max > 1e-6 { delta / max } else { 0.0 };
+    let hue_deg = if delta < 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        60.0 * ((g - b) / delta).rem_euclid(6.0)
+    } else if (max - g).abs() < 1e-6 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let is_neutral = sat < 0.14 || val < 0.10 || (val > 0.95 && sat < 0.12);
+
+    ItemColorMetrics {
+        is_placeholder: false,
+        is_neutral,
+        hue_deg: hue_deg.rem_euclid(360.0),
+        sat,
+        luma,
+    }
+}
+
+/// Определяет цветовое семейство карточки для раскладки «Цвет: кучками» в порядке спектра:
+/// 0=Красные, 1=Оранжевые/Коричневые, 2=Жёлтые, 3=Зелёные, 4=Бирюзовые/Голубые,
+/// 5=Синие, 6=Фиолетовые/Розовые, 7=Чёрно-белые/Серые, 8=Ещё не загруженные заглушки.
+fn color_cluster_slot(m: ItemColorMetrics) -> (u8, &'static str) {
+    if m.is_placeholder {
+        return (8, "color:pending");
+    }
+    if m.is_neutral {
+        return (7, "color:neutral");
+    }
+    let h = m.hue_deg;
+    if h < 18.0 || h >= 345.0 {
+        (0, "color:red")
+    } else if h < 45.0 {
+        (1, "color:orange")
+    } else if h < 75.0 {
+        (2, "color:yellow")
+    } else if h < 160.0 {
+        (3, "color:green")
+    } else if h < 205.0 {
+        (4, "color:cyan")
+    } else if h < 260.0 {
+        (5, "color:blue")
+    } else {
+        (6, "color:purple")
+    }
 }
 
 /// Возвращает стабильный ключ группы источника для раскладки «Кучками»:
@@ -239,6 +326,79 @@ pub fn apply_arrangement(
                 GROUP_LAYOUT_GAP,
             );
             for (&idx, pos) in ordered.iter().zip(positions) {
+                items[idx].position = pos;
+            }
+        }
+
+        ArrangePreset::ColorGradient => {
+            let mut color_ordered: Vec<(usize, ItemColorMetrics)> = ordered
+                .iter()
+                .map(|&idx| (idx, analyze_item_avg_color(&items[idx])))
+                .collect();
+
+            color_ordered.sort_by(|(_, a), (_, b)| {
+                let rank_a = if a.is_placeholder {
+                    2u8
+                } else if a.is_neutral {
+                    1u8
+                } else {
+                    0u8
+                };
+                let rank_b = if b.is_placeholder {
+                    2u8
+                } else if b.is_neutral {
+                    1u8
+                } else {
+                    0u8
+                };
+
+                rank_a.cmp(&rank_b).then_with(|| match rank_a {
+                    // Цветные — непрерывный градиент по цветовому кругу (красный -> ... -> розовый)
+                    0 => a
+                        .hue_deg
+                        .total_cmp(&b.hue_deg)
+                        .then_with(|| b.luma.total_cmp(&a.luma))
+                        .then_with(|| b.sat.total_cmp(&a.sat)),
+                    // Нейтральные ч/б — плавно от белого к чёрному
+                    1 => b.luma.total_cmp(&a.luma),
+                    _ => std::cmp::Ordering::Equal,
+                })
+            });
+
+            let sizes: Vec<Vec2> = color_ordered.iter().map(|&(idx, _)| items[idx].size).collect();
+            let positions = compute_drop_grid_positions(group_center, &sizes, gap);
+            for ((idx, _), pos) in color_ordered.into_iter().zip(positions) {
+                items[idx].position = pos;
+            }
+        }
+
+        ArrangePreset::ColorClusters => {
+            let mut clustered: Vec<(usize, u8, &'static str, ItemColorMetrics)> = ordered
+                .iter()
+                .map(|&idx| {
+                    let m = analyze_item_avg_color(&items[idx]);
+                    let (slot, key) = color_cluster_slot(m);
+                    (idx, slot, key, m)
+                })
+                .collect();
+
+            clustered.sort_by(|(_, slot_a, _, a), (_, slot_b, _, b)| {
+                slot_a
+                    .cmp(slot_b)
+                    .then_with(|| b.luma.total_cmp(&a.luma))
+                    .then_with(|| a.hue_deg.total_cmp(&b.hue_deg))
+            });
+
+            let sizes: Vec<Vec2> = clustered.iter().map(|&(idx, _, _, _)| items[idx].size).collect();
+            let keys: Vec<String> = clustered.iter().map(|&(_, _, key, _)| key.to_string()).collect();
+            let positions = compute_grouped_drop_grid_positions(
+                group_center,
+                &sizes,
+                &keys,
+                gap,
+                GROUP_LAYOUT_GAP,
+            );
+            for ((idx, _, _, _), pos) in clustered.into_iter().zip(positions) {
                 items[idx].position = pos;
             }
         }
@@ -482,5 +642,92 @@ mod tests {
 
         let gap_between_clusters = items[1].position.x - (items[2].position.x + items[2].size.x);
         assert!(gap_between_clusters >= GROUP_LAYOUT_GAP - 1e-3);
+    }
+
+    fn make_solid_color_item(id: u64, rgb: [u8; 3], x: f32) -> CanvasItem {
+        let mut lod = build_placeholder_lod();
+        lod.is_placeholder = false;
+        lod.avg_rgb = rgb;
+        CanvasItem::new(
+            id,
+            MediaSource::DiskFile(PathBuf::from(format!("color_{}.png", id))),
+            Vec2::new(x, 0.0),
+            Vec2::new(120.0, 120.0),
+            (120, 120),
+            1000,
+            id as i64,
+            Arc::new(lod),
+        )
+    }
+
+    #[test]
+    fn test_color_gradient_orders_spectrum_then_grayscale_then_placeholders() {
+        let mut placeholder = CanvasItem::new(
+            5,
+            MediaSource::DiskFile(PathBuf::from("pending.png")),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(120.0, 120.0),
+            (120, 120),
+            1000,
+            5,
+            Arc::new(build_placeholder_lod()),
+        );
+        placeholder.position = Vec2::new(0.0, 0.0);
+
+        let mut items = vec![
+            placeholder,                                       // 0: placeholder (должен уйти в самый конец)
+            make_solid_color_item(1, [40, 40, 40], 150.0),     // 1: тёмно-серый
+            make_solid_color_item(2, [30, 80, 230], 300.0),    // 2: синий (~225°)
+            make_solid_color_item(3, [230, 30, 30], 450.0),    // 3: красный (0°)
+            make_solid_color_item(4, [235, 235, 235], 600.0),  // 4: белый
+            make_solid_color_item(6, [40, 210, 50], 750.0),    // 5: зелёный (~124°)
+        ];
+
+        let changed = apply_arrangement(
+            &mut items,
+            &HashSet::new(),
+            ArrangePreset::ColorGradient,
+            DEFAULT_LAYOUT_GAP,
+        );
+        assert!(changed);
+
+        // Порядок в сетке (сверху вниз, слева направо): Красный -> Зелёный -> Синий -> Белый -> Тёмно-серый -> Заглушка
+        let mut visual_ids: Vec<(i64, i64, u64)> = items
+            .iter()
+            .map(|it| (it.position.y.round() as i64, it.position.x.round() as i64, it.id))
+            .collect();
+        visual_ids.sort();
+        let ordered_ids: Vec<u64> = visual_ids.into_iter().map(|(_, _, id)| id).collect();
+        assert_eq!(ordered_ids, vec![3, 6, 2, 4, 1, 5]);
+    }
+
+    #[test]
+    fn test_color_clusters_groups_similar_colors_with_inter_cluster_gap() {
+        let mut items = vec![
+            make_solid_color_item(1, [30, 70, 220], 0.0),     // синий тёмный
+            make_solid_color_item(2, [220, 35, 35], 150.0),   // красный
+            make_solid_color_item(3, [110, 150, 250], 300.0), // синий светлый
+            make_solid_color_item(4, [250, 110, 110], 450.0), // светло-красный
+        ];
+
+        let changed = apply_arrangement(
+            &mut items,
+            &HashSet::new(),
+            ArrangePreset::ColorClusters,
+            DEFAULT_LAYOUT_GAP,
+        );
+        assert!(changed);
+
+        // Красные (4 светлее -> 2 темнее) в первой кучке с зазором 24 px
+        let red_gap = items[1].position.x - (items[3].position.x + items[3].size.x);
+        assert!((red_gap - DEFAULT_LAYOUT_GAP).abs() < 1e-3);
+
+        // Синие (3 светлее -> 1 темнее) во второй кучке с зазором 24 px
+        let blue_gap = items[0].position.x - (items[2].position.x + items[2].size.x);
+        assert!((blue_gap - DEFAULT_LAYOUT_GAP).abs() < 1e-3);
+
+        // Между красной кучкой и синей кучкой — чёткий межгрупповой зазор >= 180 px
+        let inter_cluster_gap = items[2].position.x - (items[1].position.x + items[1].size.x);
+        assert!(inter_cluster_gap >= GROUP_LAYOUT_GAP - 1e-3);
     }
 }

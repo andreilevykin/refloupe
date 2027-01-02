@@ -18,6 +18,7 @@ use crate::ui::theme::{
 pub enum ProjectModalAction {
     SetStorageMode(ProjectStorageMode),
     ToggleStripMetadata,
+    ToggleMaxCompression,
     ExtractAllOriginals,
     QuickSaveRfb,
     SaveRfbAs,
@@ -37,6 +38,7 @@ fn backdrop_style(_theme: &Theme) -> container::Style {
 pub fn view_project_modal<'a, Message: Clone + 'a>(
     storage_mode: ProjectStorageMode,
     strip_metadata: bool,
+    max_compression: bool,
     current_project_path: Option<&'a Path>,
     photo_count: usize,
     annotation_count: usize,
@@ -81,7 +83,7 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
     };
 
     let embed_active = storage_mode == ProjectStorageMode::EmbedAll;
-    let embed_sub = text("Автономный SQLite с lossless-упаковкой (Lossless WebP + Zstd-9): без потери пикселей и дублей, удобно переносить на другой ПК.")
+    let embed_sub = text("Автономный SQLite без потери пикселей и дублей: быстрое потоковое сохранение, удобно переносить на другой ПК.")
         .size(11);
     let embed_sub_styled: Element<'a, Message> = if embed_active {
         embed_sub.color(Color::from_rgba(1.0, 1.0, 1.0, 0.88)).into()
@@ -153,6 +155,29 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
+    let max_comp_label = if max_compression { "Вкл" } else { "Выкл" };
+    let mut max_comp_btn = button(text(max_comp_label).size(12))
+        .padding([6, 12])
+        .style(dock_button(max_compression));
+    if !is_saving {
+        max_comp_btn = max_comp_btn.on_press(map_msg(ProjectModalAction::ToggleMaxCompression));
+    }
+    let max_comp_row = row![
+        column![
+            text("Максимальное сжатие (дольше)")
+                .size(12)
+                .style(primary_text),
+            text("Перекодирует PNG в Lossless WebP и сжимает Zstd-9 (меньше файл, но заметно дольше сохранение).")
+                .size(11)
+                .style(muted_text),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        max_comp_btn,
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
     let mut utility_row = row![].spacing(8).align_y(Alignment::Center);
     if !is_saving {
         if photo_count > 0 {
@@ -183,7 +208,7 @@ pub fn view_project_modal<'a, Message: Clone + 'a>(
     .spacing(11);
 
     if embed_active {
-        body = body.push(strip_row);
+        body = body.push(strip_row).push(max_comp_row);
     }
 
     if let Some(tracker) = save_tracker {

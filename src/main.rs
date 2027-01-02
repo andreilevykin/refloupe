@@ -79,6 +79,7 @@ fn install_crash_logger() {
 fn main() -> iced::Result {
     install_crash_logger();
     io::source::cleanup_stale_pur2_temp_files();
+    platform::clipboard_files::cleanup_stale_clipboard_temp_dirs();
 
     tracing_subscriber::fmt()
         .with_env_filter(

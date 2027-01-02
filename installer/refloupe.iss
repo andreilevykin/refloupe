@@ -1,6 +1,6 @@
-; Inno Setup 6 installer script for RefLoupe v1.3.3
+; Inno Setup 6 installer script for RefLoupe v1.3.4
 #define MyAppName "RefLoupe"
-#define MyAppVersion "1.3.3"
+#define MyAppVersion "1.3.4"
 #define MyAppPublisher "RefLoupe"
 #define MyAppExeName "refloupe.exe"
 

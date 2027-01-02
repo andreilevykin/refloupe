@@ -27,8 +27,8 @@ use crate::canvas::annotations::{
     bake_orphaned_arrow_endpoints, compute_plain_text_render_metrics, compute_sticky_render_metrics,
     find_word_bounds_at, hit_test_caret_char_index, locate_caret_in_wrapped_lines,
     sync_attached_arrow_fallbacks, wrap_text_lines_with_usable_width, AnnotationColor,
-    AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool, StrokeThickness,
-    ToolbarSpawnKind, MAX_ANNOTATION_FONT_SIZE, MIN_ANNOTATION_FONT_SIZE,
+    AnnotationId, AnnotationItem, AnnotationKind, AnnotationTool, ArrowEndpoint, AttachTarget,
+    StrokeThickness, ToolbarSpawnKind, MAX_ANNOTATION_FONT_SIZE, MIN_ANNOTATION_FONT_SIZE,
 };
 use crate::canvas::camera::CanvasCamera;
 use crate::canvas::history::HistoryStack;
@@ -45,6 +45,7 @@ use crate::canvas::widget::{CanvasWidgetEvent, DraftCanvasPreview, InfiniteCanva
 use crate::io::dedup::{compute_blake3, compute_dct_phash, DedupMode, DedupRegistry};
 use crate::io::project_rfb::{LoadedProjectScene, ProjectStorageMode};
 use crate::io::source::MediaSource;
+use crate::platform::clipboard_files::ClipboardCanvasItemEntry;
 use crate::platform::hotkeys::normalize_shortcut_key;
 use crate::ui::annotation_toolbar::{tool_hint_ru, AnnotationBarAction};
 use crate::ui::context_menu::ContextMenuTarget;
@@ -373,6 +374,264 @@ impl CanvasWorkspace {
             self.is_dirty = false;
         }
         self.last_status = Some(scene.status_summary);
+    }
+
+    /// Аддитивно добавляет содержимое проекта `.rfb` или `.pur` на текущий холст БЕЗ его сброса:
+    /// - сохраняет снимок в `Undo` (`Ctrl+Z` откатывает добавление всей сцены целиком);
+    /// - сдвигает новую сцену правее текущей доски с зазором `GROUP_LAYOUT_GAP`;
+    /// - перенумеровывает ID карточек, групп Draw.io, пометок, z-порядок и привязанные концы стрелок;
+    /// - сохраняет путь текущего открытого проекта (`current_project_path`) нетронутым.
+    pub fn merge_loaded_project(&mut self, scene: LoadedProjectScene) -> (usize, usize) {
+        if scene.items.is_empty() && scene.annotations.is_empty() {
+            self.last_status = Some("Добавляемая сцена пуста".to_string());
+            return (0, 0);
+        }
+
+        self.commit_text_edit();
+        self.active_crop_id = None;
+        self.entered_group_id = None;
+        self.toolbar_drag_spawn = None;
+        self.active_draft_preview = None;
+        self.clear_active_drag_guides();
+        self.record_history();
+
+        let was_empty = self.items.is_empty() && self.annotations.is_empty();
+
+        // Вычисляем границы входящей сцены (карточки + пометки)
+        let mut in_min = Vec2::splat(f32::INFINITY);
+        let mut in_max = Vec2::splat(f32::NEG_INFINITY);
+        for it in &scene.items {
+            let (imin, imax) = it.aabb();
+            in_min = in_min.min(imin);
+            in_max = in_max.max(imax);
+        }
+        for ann in &scene.annotations {
+            let (amin, amax) = ann.resolved_aabb(&scene.items, &scene.annotations);
+            in_min = in_min.min(amin);
+            in_max = in_max.max(amax);
+        }
+
+        let shift = if !in_min.is_finite() || !in_max.is_finite() {
+            Vec2::ZERO
+        } else if was_empty {
+            let in_center = (in_min + in_max) * 0.5;
+            self.camera.viewport_center_world() - in_center
+        } else {
+            let (board_min, board_max) = self.world_bounds().unwrap_or((Vec2::ZERO, Vec2::ZERO));
+            let board_center_y = (board_min.y + board_max.y) * 0.5;
+            let in_height = (in_max.y - in_min.y).max(0.0);
+            Vec2::new(
+                board_max.x + GROUP_LAYOUT_GAP - in_min.x,
+                (board_center_y - in_height * 0.5) - in_min.y,
+            )
+        };
+
+        let mut item_id_map: HashMap<CanvasItemId, CanvasItemId> =
+            HashMap::with_capacity(scene.items.len());
+        let mut group_id_map: HashMap<CanvasGroupId, CanvasGroupId> = HashMap::new();
+        let mut ann_id_map: HashMap<AnnotationId, AnnotationId> =
+            HashMap::with_capacity(scene.annotations.len());
+
+        for it in &scene.items {
+            let new_id = self.next_id;
+            self.next_id += 1;
+            item_id_map.insert(it.id, new_id);
+            if let Some(old_gid) = it.group_id {
+                group_id_map.entry(old_gid).or_insert_with(|| {
+                    let g = self.next_group_id;
+                    self.next_group_id += 1;
+                    g
+                });
+            }
+        }
+        for ann in &scene.annotations {
+            let new_aid = self.next_annotation_id;
+            self.next_annotation_id += 1;
+            ann_id_map.insert(ann.id, new_aid);
+        }
+
+        self.selected.clear();
+        self.selected_annotations.clear();
+
+        let mut added_items = 0usize;
+        for mut item in scene.items {
+            let Some(&new_id) = item_id_map.get(&item.id) else {
+                continue;
+            };
+            item.id = new_id;
+            item.position += shift;
+            item.z_index = self.next_z;
+            self.next_z += 1;
+            item.group_id = item.group_id.and_then(|g| group_id_map.get(&g).copied());
+            self.selected.insert(new_id);
+            self.items.push(item);
+            added_items += 1;
+        }
+
+        let remap_endpoint = |ep: &mut ArrowEndpoint| match ep {
+            ArrowEndpoint::Free(pt) => *pt += shift,
+            ArrowEndpoint::Attached { target, fallback } => {
+                *fallback += shift;
+                match target {
+                    AttachTarget::Image(old_id) => {
+                        if let Some(&new_id) = item_id_map.get(old_id) {
+                            *old_id = new_id;
+                        }
+                    }
+                    AttachTarget::Annotation(old_aid) => {
+                        if let Some(&new_aid) = ann_id_map.get(old_aid) {
+                            *old_aid = new_aid;
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut added_anns = 0usize;
+        for mut ann in scene.annotations {
+            let Some(&new_aid) = ann_id_map.get(&ann.id) else {
+                continue;
+            };
+            ann.id = new_aid;
+            ann.z_index = self.next_z;
+            self.next_z += 1;
+            match &mut ann.kind {
+                AnnotationKind::Arrow { start, end } => {
+                    remap_endpoint(start);
+                    remap_endpoint(end);
+                }
+                _ => ann.translate(shift),
+            }
+            self.selected_annotations.insert(new_aid);
+            self.annotations.push(ann);
+            added_anns += 1;
+        }
+
+        sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
+        self.rebuild_dedup_registry_from_current_items();
+        self.tile_cache.invalidate_all_layout();
+        self.tile_cache.ensure_spatial_index(&self.items);
+
+        if was_empty {
+            self.fit_all_or_selection(true);
+        }
+
+        self.last_status = Some(format!(
+            "Добавлено на холст: {} фото, {} пометок (Ctrl+Z — отменить)",
+            added_items, added_anns
+        ));
+        (added_items, added_anns)
+    }
+
+    /// Вставляет карточки из межоконного буфера обмена (`RefLoupe.CanvasItems.v1`) с сохранением
+    /// их взаимного расположения, размеров, поворотов, отражений, обрезки и пользовательских групп Draw.io.
+    pub fn insert_clipboard_canvas_items(
+        &mut self,
+        entries: Vec<(PreparedCanvasAsset, ClipboardCanvasItemEntry)>,
+        anchor_center: Vec2,
+    ) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+
+        self.commit_text_edit();
+        self.active_crop_id = None;
+        self.entered_group_id = None;
+        self.record_history();
+
+        let was_empty = self.items.is_empty() && self.annotations.is_empty();
+
+        // Определяем габариты вставляемого блока в локальных координатах
+        let mut local_min = Vec2::splat(f32::INFINITY);
+        let mut local_max = Vec2::splat(f32::NEG_INFINITY);
+        for (asset, meta) in &entries {
+            let pos = Vec2::new(meta.rel_pos[0], meta.rel_pos[1]);
+            let sz = if meta.size[0] >= 16.0 && meta.size[1] >= 16.0 {
+                Vec2::new(meta.size[0], meta.size[1])
+            } else {
+                initial_canvas_display_size(asset.original_dims.0, asset.original_dims.1)
+            };
+            local_min = local_min.min(pos);
+            local_max = local_max.max(pos + sz);
+        }
+        if !local_min.is_finite() || !local_max.is_finite() {
+            local_min = Vec2::ZERO;
+            local_max = Vec2::ZERO;
+        }
+        let block_center = (local_min + local_max) * 0.5;
+        let mut origin_shift = anchor_center - block_center;
+
+        // Если вставляем поверх уже выделенных карточек с тем же центром (Ctrl+C -> Ctrl+V на том же холсте),
+        // слегка сдвигаем копию на +36 px, чтобы пользователь сразу видел вставленный дубликат.
+        if let Some((sel_min, sel_max)) = self.selected_photos_bounds() {
+            let sel_center = (sel_min + sel_max) * 0.5;
+            if (sel_center - anchor_center).length() < 48.0 {
+                origin_shift += Vec2::new(36.0, 36.0);
+            }
+        }
+
+        let mut group_remap: HashMap<u32, CanvasGroupId> = HashMap::new();
+        self.selected.clear();
+        self.selected_annotations.clear();
+
+        let mut added = 0usize;
+        for (asset, meta) in entries {
+            let id = self.next_id;
+            self.next_id += 1;
+            let z = self.next_z;
+            self.next_z += 1;
+
+            let sz = if meta.size[0] >= 16.0 && meta.size[1] >= 16.0 {
+                Vec2::new(meta.size[0], meta.size[1])
+            } else {
+                initial_canvas_display_size(asset.original_dims.0, asset.original_dims.1)
+            };
+            let pos = Vec2::new(meta.rel_pos[0], meta.rel_pos[1]) + origin_shift;
+
+            let mut item = CanvasItem::new(
+                id,
+                asset.source,
+                pos,
+                sz,
+                asset.original_dims,
+                asset.file_size_bytes,
+                z,
+                asset.lod,
+            );
+            if meta.uncropped_size[0] >= 16.0 && meta.uncropped_size[1] >= 16.0 {
+                item.uncropped_size = Vec2::new(meta.uncropped_size[0], meta.uncropped_size[1]);
+            }
+            item.rotation_deg = meta.rotation_deg;
+            item.flip_x = meta.flip_x;
+            item.flip_y = meta.flip_y;
+            item.crop_uv = meta.crop_uv;
+            item.dedup_fp = asset.dedup_fp;
+            item.group_id = meta.local_group.map(|lg| {
+                *group_remap.entry(lg).or_insert_with(|| {
+                    let g = self.next_group_id;
+                    self.next_group_id += 1;
+                    g
+                })
+            });
+            if item.has_nondestructive_transform() {
+                item.refresh_transform_cache(false);
+            }
+
+            self.items.push(item);
+            self.selected.insert(id);
+            added += 1;
+        }
+
+        self.cleanup_singleton_groups();
+        self.rebuild_dedup_registry_from_current_items();
+        self.tile_cache.invalidate_all_layout();
+        self.tile_cache.ensure_spatial_index(&self.items);
+
+        if was_empty {
+            self.fit_all_or_selection(true);
+        }
+
+        added
     }
 
     pub fn is_editing_text(&self) -> bool {
@@ -1710,8 +1969,37 @@ impl CanvasWorkspace {
         }
         self.active_crop_id = None;
         self.record_history();
-        apply_arrangement(&mut self.items, &self.selected, preset, DEFAULT_LAYOUT_GAP);
+        let changed = apply_arrangement(&mut self.items, &self.selected, preset, DEFAULT_LAYOUT_GAP);
         sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
+
+        if changed {
+            let pending_placeholders = self.items.iter().filter(|it| it.lod.is_placeholder).count();
+            let pending_note = if pending_placeholders > 0 {
+                format!(" · ещё догружаются: {}", pending_placeholders)
+            } else {
+                String::new()
+            };
+            match preset {
+                ArrangePreset::ColorGradient => {
+                    self.last_status = Some(format!(
+                        "Сортировка по цвету: плавный градиент{} (Ctrl+Z — вернуть)",
+                        pending_note
+                    ));
+                }
+                ArrangePreset::ColorClusters => {
+                    self.last_status = Some(format!(
+                        "Сортировка по цвету: кучками по оттенкам{} (Ctrl+Z — вернуть)",
+                        pending_note
+                    ));
+                }
+                ArrangePreset::GroupedBySource => {
+                    self.last_status = Some(
+                        "Разложено кучками по папкам и архивам (Ctrl+Z — вернуть)".to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn undo(&mut self) -> bool {
@@ -3432,5 +3720,184 @@ mod step3_order_tests {
         assert_eq!(ws.items.len(), 1);
         assert_eq!(ws.items[0].group_id, None);
         assert_eq!(ws.entered_group_id, None);
+    }
+
+    #[test]
+    fn test_merge_loaded_project_preserves_existing_remaps_ids_groups_arrows_and_undo() {
+        let mut ws = CanvasWorkspace::new();
+        let lod = Arc::new(crate::io::formats::build_placeholder_lod());
+
+        // На текущем холсте уже есть 1 фото (id=1) и сохранённый путь проекта
+        ws.items.push(CanvasItem::new(
+            1,
+            MediaSource::DiskFile(PathBuf::from("base.png")),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(200.0, 200.0),
+            (200, 200),
+            1000,
+            1,
+            Arc::clone(&lod),
+        ));
+        ws.next_id = 2;
+        ws.next_z = 2;
+        ws.current_project_path = Some(PathBuf::from("C:/Projects/main.rfb"));
+
+        // Входящая сцена `.rfb`/`.pur` имеет конфликтующие ID (1, 2), группу (1) и привязанную стрелку 1 -> 2
+        let mut in_a = CanvasItem::new(
+            1,
+            MediaSource::DiskFile(PathBuf::from("in_a.png")),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(150.0, 150.0),
+            (150, 150),
+            900,
+            1,
+            Arc::clone(&lod),
+        );
+        in_a.group_id = Some(1);
+        let mut in_b = CanvasItem::new(
+            2,
+            MediaSource::DiskFile(PathBuf::from("in_b.png")),
+            Vec2::new(200.0, 0.0),
+            Vec2::new(150.0, 150.0),
+            (150, 150),
+            900,
+            2,
+            Arc::clone(&lod),
+        );
+        in_b.group_id = Some(1);
+
+        let arrow = AnnotationItem::new_arrow(
+            1,
+            3,
+            AnnotationColor::Amber,
+            StrokeThickness::Medium,
+            ArrowEndpoint::Attached {
+                target: AttachTarget::Image(1),
+                fallback: Vec2::new(75.0, 75.0),
+            },
+            ArrowEndpoint::Attached {
+                target: AttachTarget::Image(2),
+                fallback: Vec2::new(275.0, 75.0),
+            },
+        );
+
+        let incoming = LoadedProjectScene {
+            project_path: Some(PathBuf::from("C:/Projects/extra.rfb")),
+            storage_mode: ProjectStorageMode::EmbedAll,
+            items: vec![in_a, in_b],
+            annotations: vec![arrow],
+            camera_offset: Vec2::ZERO,
+            camera_zoom: 1.0,
+            dedup_mode: DedupMode::ExactOnly,
+            dedup_registry: DedupRegistry::new(),
+            magnetic_snap_enabled: true,
+            status_summary: "extra".to_string(),
+        };
+
+        let (added_imgs, added_anns) = ws.merge_loaded_project(incoming);
+        assert_eq!(added_imgs, 2);
+        assert_eq!(added_anns, 1);
+        assert_eq!(ws.items.len(), 3);
+        // Путь текущего проекта не перезаписан!
+        assert_eq!(
+            ws.current_project_path,
+            Some(PathBuf::from("C:/Projects/main.rfb"))
+        );
+
+        // Новые карточки получили уникальные ID (2 и 3), общую новую группу и сдвиг правее базового холста (>= 200 + 180)
+        assert_eq!(ws.items[1].id, 2);
+        assert_eq!(ws.items[2].id, 3);
+        assert!(ws.items[1].position.x >= 200.0 + GROUP_LAYOUT_GAP - 1e-2);
+        assert!(ws.items[1].group_id.is_some());
+        assert_eq!(ws.items[1].group_id, ws.items[2].group_id);
+
+        // Стрелка перепривязалась к новым ID (2 -> 3), а не к старой карточке 1!
+        match &ws.annotations[0].kind {
+            AnnotationKind::Arrow { start, end } => {
+                assert!(matches!(
+                    start,
+                    ArrowEndpoint::Attached {
+                        target: AttachTarget::Image(2),
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    end,
+                    ArrowEndpoint::Attached {
+                        target: AttachTarget::Image(3),
+                        ..
+                    }
+                ));
+            }
+            _ => panic!("Expected Arrow annotation"),
+        }
+
+        // Ctrl+Z целиком откатывает добавленную сцену
+        assert!(ws.undo());
+        assert_eq!(ws.items.len(), 1);
+        assert_eq!(ws.annotations.len(), 0);
+    }
+
+    #[test]
+    fn test_insert_clipboard_canvas_items_preserves_layout_transforms_and_groups() {
+        let mut ws = CanvasWorkspace::new();
+        let lod = Arc::new(crate::io::formats::build_placeholder_lod());
+
+        let asset1 = PreparedCanvasAsset {
+            source: MediaSource::DiskFile(PathBuf::from("clip_1.png")),
+            original_dims: (400, 300),
+            file_size_bytes: 2048,
+            lod: Arc::clone(&lod),
+            dedup_fp: crate::io::dedup::DedupFingerprint::default(),
+        };
+        let asset2 = PreparedCanvasAsset {
+            source: MediaSource::DiskFile(PathBuf::from("clip_2.png")),
+            original_dims: (400, 300),
+            file_size_bytes: 2048,
+            lod,
+            dedup_fp: crate::io::dedup::DedupFingerprint::default(),
+        };
+
+        let meta1 = ClipboardCanvasItemEntry {
+            file_path: "clip_1.png".to_string(),
+            display_name: "clip_1.png".to_string(),
+            rel_pos: [0.0, 0.0],
+            size: [200.0, 150.0],
+            uncropped_size: [200.0, 150.0],
+            rotation_deg: 90.0,
+            flip_x: true,
+            flip_y: false,
+            crop_uv: [0.1, 0.0, 0.9, 1.0],
+            local_group: Some(0),
+        };
+        let meta2 = ClipboardCanvasItemEntry {
+            file_path: "clip_2.png".to_string(),
+            display_name: "clip_2.png".to_string(),
+            rel_pos: [240.0, 30.0],
+            size: [180.0, 120.0],
+            uncropped_size: [180.0, 120.0],
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: true,
+            crop_uv: [0.0, 0.0, 1.0, 1.0],
+            local_group: Some(0),
+        };
+
+        let added = ws.insert_clipboard_canvas_items(
+            vec![(asset1, meta1), (asset2, meta2)],
+            Vec2::new(500.0, 500.0),
+        );
+        assert_eq!(added, 2);
+        assert_eq!(ws.items.len(), 2);
+        // Взаимный вектор между карточками точно сохранён (240, 30)
+        let delta = ws.items[1].position - ws.items[0].position;
+        assert!((delta.x - 240.0).abs() < 1e-2);
+        assert!((delta.y - 30.0).abs() < 1e-2);
+        // Трансформации и группа Draw.io сохранены
+        assert!((ws.items[0].rotation_deg - 90.0).abs() < 1e-3);
+        assert!(ws.items[0].flip_x);
+        assert!(ws.items[1].flip_y);
+        assert!(ws.items[0].group_id.is_some());
+        assert_eq!(ws.items[0].group_id, ws.items[1].group_id);
     }
 }

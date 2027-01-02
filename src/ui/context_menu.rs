@@ -59,6 +59,7 @@ pub enum ContextMenuAction {
     Close,
     // Карточка на Холсте
     OpenImageInViewer(CanvasItemId),
+    CopySelected,
     ToggleCrop,
     RotateCw90,
     RotateCcw90,
@@ -79,6 +80,7 @@ pub enum ContextMenuAction {
     // Пустой Холст
     AddFilesOrArchives,
     AddFolder,
+    AppendProjectScene,
     PasteClipboard,
     PlaceStickyAt(Vec2),
     PlaceTextAt(Vec2),
@@ -240,10 +242,29 @@ fn arrange_compact_block<'a, Message: Clone + 'a>(
     ]
     .spacing(4);
 
+    let row3 = row![
+        button(text("Цвет: градиент").size(11))
+            .width(Length::Fill)
+            .padding([5, 6])
+            .style(dock_button(false))
+            .on_press(map_msg(ContextMenuAction::Arrange(
+                ArrangePreset::ColorGradient
+            ))),
+        button(text("Цвет: кучками").size(11))
+            .width(Length::Fill)
+            .padding([5, 6])
+            .style(dock_button(false))
+            .on_press(map_msg(ContextMenuAction::Arrange(
+                ArrangePreset::ColorClusters
+            ))),
+    ]
+    .spacing(4);
+
     column![
         text(title).size(10).style(muted_text),
         row1,
         row2,
+        row3,
     ]
     .spacing(4)
     .padding([2, 4])
@@ -261,7 +282,7 @@ fn estimate_menu_height(target: &ContextMenuTarget, is_fullscreen: bool) -> f32 
             in_entered_group,
             ..
         } => {
-            let mut h = 290.0;
+            let mut h = 320.0;
             if *can_group {
                 h += 30.0;
             }
@@ -272,7 +293,7 @@ fn estimate_menu_height(target: &ContextMenuTarget, is_fullscreen: bool) -> f32 
                 h += 30.0;
             }
             if *selected_photos >= 2 {
-                h += 88.0;
+                h += 118.0;
             }
             if *has_transforms {
                 h += 30.0;
@@ -288,16 +309,16 @@ fn estimate_menu_height(target: &ContextMenuTarget, is_fullscreen: bool) -> f32 
         }
         ContextMenuTarget::CanvasEmpty { item_count, .. } => {
             if *item_count >= 2 {
-                372.0
+                432.0
             } else if *item_count == 1 {
-                286.0
+                316.0
             } else {
-                210.0
+                240.0
             }
         }
         ContextMenuTarget::ViewerImage { has_media, .. } => {
             if *has_media {
-                210.0
+                240.0
             } else {
                 110.0
             }
@@ -331,6 +352,14 @@ pub fn view_context_menu<'a, Message: Clone + 'a>(
                     is_light,
                     false,
                     map_msg(ContextMenuAction::OpenImageInViewer(*item_id)),
+                ))
+                .push(menu_text_btn(
+                    if *selected_photos > 1 {
+                        "Копировать файлы (Ctrl+C)"
+                    } else {
+                        "Копировать файл (Ctrl+C)"
+                    },
+                    map_msg(ContextMenuAction::CopySelected),
                 ))
                 .push(horizontal_divider());
 
@@ -539,6 +568,10 @@ pub fn view_context_menu<'a, Message: Clone + 'a>(
                     map_msg(ContextMenuAction::AddFolder),
                 ))
                 .push(menu_text_btn(
+                    "Добавить сцену (.rfb / .pur)...",
+                    map_msg(ContextMenuAction::AppendProjectScene),
+                ))
+                .push(menu_text_btn(
                     "Вставить из буфера (Ctrl+V)",
                     map_msg(ContextMenuAction::PasteClipboard),
                 ))
@@ -603,6 +636,10 @@ pub fn view_context_menu<'a, Message: Clone + 'a>(
         } => {
             if *has_media {
                 items_col = items_col
+                    .push(menu_text_btn(
+                        "Копировать файл (Ctrl+C)",
+                        map_msg(ContextMenuAction::CopySelected),
+                    ))
                     .push(menu_icon_btn(
                         UiIcon::Plus,
                         "Отправить на Холст (Shift+Enter)",

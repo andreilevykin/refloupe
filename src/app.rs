@@ -45,7 +45,7 @@ use crate::io::converter::{
     suggested_copy_filename, BatchExportJobItem, BatchExportOptions, BatchExportScope,
     BatchExportSummary, BatchGeometryMode, BatchResizeLimit,
 };
-use crate::io::dedup::DedupRegistry;
+use crate::io::dedup::{DedupMode, DedupRegistry};
 use crate::io::formats::{LodPyramid, RgbaBitmap};
 use crate::io::lossless_pack::{
     extract_originals_to_dir_blocking, ExtractOriginalJob, ExtractOriginalsSummary,
@@ -70,6 +70,10 @@ use crate::io::source::{
     ProjectFileKind, ALL_IMAGE_EXTENSIONS, ARCHIVE_EXTENSIONS, PROJECT_EXTENSIONS,
 };
 use crate::io::{format_file_size, read_clipboard_image};
+use crate::platform::clipboard_files::{
+    copy_canvas_jobs_to_system_clipboard_blocking, read_system_clipboard_content_blocking,
+    ClipboardCanvasItemEntry, ClipboardCopyJob, ClipboardCopySummary, SystemClipboardContent,
+};
 use crate::platform::explorer_order::list_directory_for_target;
 use crate::platform::file_assoc::{
     register_windows_file_associations, unregister_windows_file_associations,
@@ -136,6 +140,19 @@ impl PendingUnsavedAction {
 }
 
 #[derive(Debug, Clone)]
+pub enum ViewerClipboardResult {
+    Image(LoadedMedia),
+    OpenPath(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub enum CanvasClipboardPasteResult {
+    RefLoupeItems(Vec<(PreparedCanvasAsset, ClipboardCanvasItemEntry)>),
+    Files(Vec<PathBuf>),
+    Screenshot(Option<PreparedCanvasAsset>, bool, DedupRegistry),
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     // Диалоги открытия файлов, архивов и папок
     OpenViewerFileOrArchiveDialog,
@@ -149,9 +166,11 @@ pub enum Message {
 
     // Drag & Drop и буфер обмена
     FileDropped(PathBuf),
+    CopySelectedToClipboard,
+    ClipboardCopyFinished(Result<ClipboardCopySummary, String>),
     PasteFromClipboard,
-    ViewerClipboardLoaded(Result<LoadedMedia, String>),
-    CanvasClipboardImported(u64, Result<(Option<PreparedCanvasAsset>, bool, DedupRegistry), String>),
+    ViewerClipboardLoaded(Result<ViewerClipboardResult, String>),
+    CanvasClipboardImported(u64, Result<CanvasClipboardPasteResult, String>),
 
     // Просмотрщик (папки с подпапками + покадровый режим)
     ViewerListingReady(u64, Option<MediaSource>, Result<ViewerSourceListing, String>),
@@ -181,9 +200,12 @@ pub enum Message {
     // Проекты (.rfb / .pur), авточерновик, прогресс загрузки, конвертер и метаданные
     OpenProjectDialog,
     ProjectOpenPathPicked(Option<PathBuf>),
+    AppendProjectDialog,
+    AppendProjectPathPicked(Option<PathBuf>),
     ProjectLoaded {
         import_gen: u64,
         is_recovery: bool,
+        append_to_canvas: bool,
         result: Result<LoadedProjectScene, String>,
     },
     RestoreRecoveryDraft,
@@ -343,6 +365,7 @@ pub struct RefLoupeApp {
 
     project_modal_open: bool,
     project_strip_metadata: bool,
+    project_max_compression: bool,
     active_project_tracker: Option<Arc<ImportProgressTracker>>,
     project_save_generation: u64,
     is_saving_autodraft: bool,
@@ -416,6 +439,7 @@ impl RefLoupeApp {
             batch_export_status: None,
             project_modal_open: false,
             project_strip_metadata: false,
+            project_max_compression: false,
             active_project_tracker: None,
             project_save_generation: 0,
             is_saving_autodraft: false,
@@ -433,7 +457,7 @@ impl RefLoupeApp {
 
         let startup_task = if let Some(target) = initial_target {
             if is_project_file_path(&target) {
-                app.begin_open_project_file(target, false)
+                app.begin_open_project_file(target, false, false)
             } else if target.is_file() && is_supported_archive_path(&target) {
                 // Архивы из Проводника сразу открываются целиком всеми изображениями в режиме Холста!
                 app.mode = WorkspaceMode::Canvas;
@@ -697,21 +721,24 @@ impl RefLoupeApp {
                 if paths.is_empty() {
                     return Task::none();
                 }
-                // Если выбран ровно один файл проекта (.rfb или .pur на пустом холсте) — открываем его как полноценную сцену с координатами!
                 if paths.len() == 1 && is_project_file_path(&paths[0]) {
                     let only = paths.into_iter().next().unwrap();
-                    let is_rfb = detect_project_kind(&only) == Some(ProjectFileKind::RefLoupeRfb);
-                    if is_rfb || self.canvas_workspace.total_object_count() == 0 {
-                        return self.request_open_project_file(only, false);
+                    if self.canvas_workspace.total_object_count() > 0 {
+                        return self.begin_open_project_file(only, false, true);
                     }
-                    return self.spawn_canvas_batch_import(vec![only]);
+                    return self.request_open_project_file(only, false);
                 }
                 self.spawn_canvas_batch_import(paths)
             }
 
             Message::FileDropped(path) => {
                 if is_project_file_path(&path) {
-                    self.request_open_project_file(path, false)
+                    // На непустой холст сцена `.rfb`/`.pur` добавляется аддитивно без сброса текущего холста!
+                    if self.canvas_workspace.total_object_count() > 0 {
+                        self.begin_open_project_file(path, false, true)
+                    } else {
+                        self.request_open_project_file(path, false)
+                    }
                 } else if path.is_file() && is_supported_archive_path(&path) {
                     self.slideshow.stop();
                     self.mode = WorkspaceMode::Canvas;
@@ -881,13 +908,119 @@ impl RefLoupeApp {
                 )
             }
 
+            Message::CopySelectedToClipboard => {
+                self.menu_open = false;
+                let jobs: Vec<ClipboardCopyJob> = if self.mode == WorkspaceMode::Viewer {
+                    if let Some(media) = &self.active_media {
+                        let fallback_bmp = self
+                            .canvas_workspace
+                            .items
+                            .iter()
+                            .find(|it| it.source == media.source)
+                            .map(|it| it.best_in_memory_bitmap().clone());
+                        vec![ClipboardCopyJob::from_viewer_source(
+                            media.source.clone(),
+                            fallback_bmp,
+                        )]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let mut selected_items: Vec<&crate::canvas::item::CanvasItem> = self
+                        .canvas_workspace
+                        .items
+                        .iter()
+                        .filter(|it| self.canvas_workspace.selected.contains(&it.id))
+                        .collect();
+                    selected_items.sort_by_key(|it| it.z_index);
+                    selected_items
+                        .into_iter()
+                        .map(ClipboardCopyJob::from_canvas_item)
+                        .collect()
+                };
+
+                if jobs.is_empty() {
+                    if self.mode != WorkspaceMode::Viewer {
+                        self.canvas_workspace.last_status =
+                            Some("Выделите фото для копирования (Ctrl+C)".to_string());
+                    }
+                    return Task::none();
+                }
+
+                if self.mode != WorkspaceMode::Viewer {
+                    self.canvas_workspace.last_status = Some(format!(
+                        "Копирование в буфер обмена ({} фото)...",
+                        jobs.len()
+                    ));
+                }
+
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            copy_canvas_jobs_to_system_clipboard_blocking(jobs)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::ClipboardCopyFinished,
+                )
+            }
+
+            Message::ClipboardCopyFinished(result) => {
+                match result {
+                    Ok(summary) => {
+                        let msg = if summary.copied_items == 1 {
+                            "Скопирован файл в буфер (Ctrl+V в другом окне или Проводнике)"
+                                .to_string()
+                        } else {
+                            format!(
+                                "Скопировано файлов: {} (Ctrl+V в другом окне или Проводнике)",
+                                summary.copied_items
+                            )
+                        };
+                        if self.mode == WorkspaceMode::Viewer {
+                            self.viewer_status_banner = Some(msg);
+                        } else {
+                            self.canvas_workspace.last_status = Some(msg);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Ошибка копирования (Ctrl+C): {}", err);
+                        if self.mode == WorkspaceMode::Viewer {
+                            self.viewer_status_banner = Some(msg);
+                        } else {
+                            self.canvas_workspace.last_status = Some(msg);
+                        }
+                    }
+                }
+                Task::none()
+            }
+
             Message::PasteFromClipboard => {
                 self.menu_open = false;
                 if self.mode == WorkspaceMode::Viewer {
                     Task::perform(
                         async {
                             tokio::task::spawn_blocking(|| {
-                                read_clipboard_image().map_err(|e| e.to_string())
+                                match read_system_clipboard_content_blocking() {
+                                    Some(SystemClipboardContent::RefLoupeItems(payload)) => {
+                                        if let Some(first) = payload.items.into_iter().next() {
+                                            return Ok(ViewerClipboardResult::OpenPath(
+                                                PathBuf::from(first.file_path),
+                                            ));
+                                        }
+                                    }
+                                    Some(SystemClipboardContent::Files(paths)) => {
+                                        if let Some(first) = paths.into_iter().next() {
+                                            return Ok(ViewerClipboardResult::OpenPath(first));
+                                        }
+                                    }
+                                    None => {}
+                                }
+                                read_clipboard_image()
+                                    .map(ViewerClipboardResult::Image)
+                                    .map_err(|e| e.to_string())
                             })
                             .await
                             .unwrap_or_else(|e| Err(e.to_string()))
@@ -901,8 +1034,49 @@ impl RefLoupeApp {
                     Task::perform(
                         async move {
                             tokio::task::spawn_blocking(move || {
-                                import_clipboard_to_canvas_blocking(dedup_mode, registry)
-                                    .map_err(|e| e.to_string())
+                                use rayon::prelude::*;
+
+                                match read_system_clipboard_content_blocking() {
+                                    Some(SystemClipboardContent::RefLoupeItems(payload)) => {
+                                        let decoded: Vec<(
+                                            PreparedCanvasAsset,
+                                            ClipboardCanvasItemEntry,
+                                        )> = payload
+                                            .items
+                                            .into_par_iter()
+                                            .filter_map(|entry| {
+                                                let src = MediaSource::DiskFile(PathBuf::from(
+                                                    &entry.file_path,
+                                                ));
+                                                let (asset_opt, _, _) =
+                                                    prepare_single_source_blocking(
+                                                        src,
+                                                        DedupMode::Off,
+                                                        DedupRegistry::new(),
+                                                    );
+                                                asset_opt.map(|a| (a, entry))
+                                            })
+                                            .collect();
+                                        if !decoded.is_empty() {
+                                            return Ok(CanvasClipboardPasteResult::RefLoupeItems(
+                                                decoded,
+                                            ));
+                                        }
+                                    }
+                                    Some(SystemClipboardContent::Files(paths)) => {
+                                        return Ok(CanvasClipboardPasteResult::Files(paths));
+                                    }
+                                    None => {}
+                                }
+
+                                let (asset_opt, was_dup, updated_reg) =
+                                    import_clipboard_to_canvas_blocking(dedup_mode, registry)
+                                        .map_err(|e| e.to_string())?;
+                                Ok(CanvasClipboardPasteResult::Screenshot(
+                                    asset_opt,
+                                    was_dup,
+                                    updated_reg,
+                                ))
                             })
                             .await
                             .unwrap_or_else(|e| Err(e.to_string()))
@@ -912,7 +1086,19 @@ impl RefLoupeApp {
                 }
             }
 
-            Message::ViewerClipboardLoaded(Ok(media)) => {
+            Message::ViewerClipboardLoaded(Ok(ViewerClipboardResult::OpenPath(path))) => {
+                if is_project_file_path(&path) {
+                    if self.canvas_workspace.total_object_count() > 0 {
+                        self.begin_open_project_file(path, false, true)
+                    } else {
+                        self.request_open_project_file(path, false)
+                    }
+                } else {
+                    self.begin_open_viewer_target(path)
+                }
+            }
+
+            Message::ViewerClipboardLoaded(Ok(ViewerClipboardResult::Image(media))) => {
                 self.preloader.next_generation();
                 self.slideshow.stop();
                 self.viewer_feed = ViewerFeedKind::Clipboard;
@@ -930,29 +1116,60 @@ impl RefLoupeApp {
                 Task::none()
             }
 
-            Message::CanvasClipboardImported(scene_gen, Ok((asset_opt, was_dup, updated_reg))) => {
+            Message::CanvasClipboardImported(scene_gen, Ok(paste_res)) => {
                 if scene_gen != self.canvas_scene_generation {
                     return Task::none();
                 }
-                if let Some(asset) = asset_opt {
-                    let center = self.canvas_workspace.camera.viewport_center_world();
-                    self.canvas_workspace.insert_prepared_batch_with_registry(
-                        vec![asset],
-                        updated_reg,
-                        Some(center),
-                        false,
-                    );
-                    if self.viewer_feed == ViewerFeedKind::None {
-                        self.viewer_feed = ViewerFeedKind::CanvasLive;
+                match paste_res {
+                    CanvasClipboardPasteResult::RefLoupeItems(entries) => {
+                        let center = self.canvas_workspace.camera.viewport_center_world();
+                        let added = self
+                            .canvas_workspace
+                            .insert_clipboard_canvas_items(entries, center);
+                        if added > 0 {
+                            if self.viewer_feed == ViewerFeedKind::None {
+                                self.viewer_feed = ViewerFeedKind::CanvasLive;
+                            }
+                            self.canvas_workspace.last_status = Some(format!(
+                                "Вставлено фото из буфера: {} (Ctrl+Z — отменить)",
+                                added
+                            ));
+                            return self.schedule_canvas_lod_upgrades();
+                        }
+                        Task::none()
                     }
-                    self.canvas_workspace.last_status =
-                        Some("Вставлено изображение из буфера обмена".to_string());
-                    return self.schedule_canvas_lod_upgrades();
-                } else if was_dup {
-                    self.canvas_workspace.last_status =
-                        Some("Дубликат из буфера обмена пропущен".to_string());
+                    CanvasClipboardPasteResult::Files(paths) => {
+                        if paths.len() == 1 && is_project_file_path(&paths[0]) {
+                            let only = paths.into_iter().next().unwrap();
+                            if self.canvas_workspace.total_object_count() > 0 {
+                                return self.begin_open_project_file(only, false, true);
+                            }
+                            return self.request_open_project_file(only, false);
+                        }
+                        self.spawn_canvas_batch_import(paths)
+                    }
+                    CanvasClipboardPasteResult::Screenshot(asset_opt, was_dup, updated_reg) => {
+                        if let Some(asset) = asset_opt {
+                            let center = self.canvas_workspace.camera.viewport_center_world();
+                            self.canvas_workspace.insert_prepared_batch_with_registry(
+                                vec![asset],
+                                updated_reg,
+                                Some(center),
+                                false,
+                            );
+                            if self.viewer_feed == ViewerFeedKind::None {
+                                self.viewer_feed = ViewerFeedKind::CanvasLive;
+                            }
+                            self.canvas_workspace.last_status =
+                                Some("Вставлено изображение из буфера обмена".to_string());
+                            return self.schedule_canvas_lod_upgrades();
+                        } else if was_dup {
+                            self.canvas_workspace.last_status =
+                                Some("Дубликат из буфера обмена пропущен".to_string());
+                        }
+                        Task::none()
+                    }
                 }
-                Task::none()
             }
 
             Message::CanvasClipboardImported(_, Err(_)) => Task::none(),
@@ -1374,6 +1591,7 @@ impl RefLoupeApp {
                     ContextMenuAction::OpenImageInViewer(item_id) => {
                         self.open_canvas_item_in_viewer(item_id)
                     }
+                    ContextMenuAction::CopySelected => self.update(Message::CopySelectedToClipboard),
                     ContextMenuAction::ToggleCrop => {
                         self.canvas_workspace.toggle_crop_mode();
                         self.schedule_canvas_lod_upgrades()
@@ -1446,6 +1664,9 @@ impl RefLoupeApp {
                         }
                     }
                     ContextMenuAction::AddFolder => self.update(Message::OpenFolderDialog),
+                    ContextMenuAction::AppendProjectScene => {
+                        self.update(Message::AppendProjectDialog)
+                    }
                     ContextMenuAction::PasteClipboard => self.update(Message::PasteFromClipboard),
                     ContextMenuAction::PlaceStickyAt(world_pt) => {
                         self.canvas_workspace.annotations_panel_open = true;
@@ -1887,6 +2108,26 @@ impl RefLoupeApp {
             }
             Message::ProjectOpenPathPicked(None) => Task::none(),
 
+            Message::AppendProjectDialog => {
+                self.menu_open = false;
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Добавить сцену RefLoupe (.rfb) или PureRef (.pur) на холст")
+                            .add_filter("Сцены (.rfb, .pur)", PROJECT_EXTENSIONS)
+                            .pick_file()
+                            .await
+                            .map(|f| f.path().to_path_buf())
+                    },
+                    Message::AppendProjectPathPicked,
+                )
+            }
+
+            Message::AppendProjectPathPicked(Some(path)) => {
+                self.begin_open_project_file(path, false, true)
+            }
+            Message::AppendProjectPathPicked(None) => Task::none(),
+
             Message::RestoreRecoveryDraft => {
                 self.menu_open = false;
                 let draft = recovery_draft_path();
@@ -1915,6 +2156,7 @@ impl RefLoupeApp {
             Message::ProjectLoaded {
                 import_gen,
                 is_recovery,
+                append_to_canvas,
                 result,
             } => {
                 if import_gen != self.import_generation {
@@ -1924,6 +2166,18 @@ impl RefLoupeApp {
                 self.canvas_workspace.is_importing = false;
                 match result {
                     Ok(scene) => {
+                        self.slideshow.stop();
+                        self.mode = WorkspaceMode::Canvas;
+                        if append_to_canvas {
+                            self.canvas_workspace.merge_loaded_project(scene);
+                            if self.viewer_feed == ViewerFeedKind::None {
+                                self.viewer_feed = ViewerFeedKind::CanvasLive;
+                            }
+                            let meta_task = self.maybe_refresh_drawer_metadata();
+                            let lod_task = self.schedule_canvas_lod_upgrades();
+                            return Task::batch([lod_task, meta_task]);
+                        }
+
                         let is_pur_without_saved_cam = scene.project_path.is_none() && !is_recovery;
                         self.canvas_scene_generation =
                             self.canvas_scene_generation.wrapping_add(1);
@@ -1931,8 +2185,6 @@ impl RefLoupeApp {
                         self.micro64_batch_in_flight = false;
                         self.lod_debounce_deadline = None;
                         self.staging_viewer_to_canvas = false;
-                        self.slideshow.stop();
-                        self.mode = WorkspaceMode::Canvas;
                         self.canvas_workspace
                             .apply_loaded_project(scene, is_recovery);
                         if is_pur_without_saved_cam {
@@ -1996,6 +2248,10 @@ impl RefLoupeApp {
                 }
                 ProjectModalAction::ToggleStripMetadata => {
                     self.project_strip_metadata = !self.project_strip_metadata;
+                    Task::none()
+                }
+                ProjectModalAction::ToggleMaxCompression => {
+                    self.project_max_compression = !self.project_max_compression;
                     Task::none()
                 }
                 ProjectModalAction::ExtractAllOriginals => {
@@ -3306,6 +3562,7 @@ impl RefLoupeApp {
             layers.push(view_project_modal(
                 self.canvas_workspace.project_storage_mode,
                 self.project_strip_metadata,
+                self.project_max_compression,
                 self.canvas_workspace.current_project_path.as_deref(),
                 self.canvas_workspace.items.len(),
                 self.canvas_workspace.annotations.len(),
@@ -3599,7 +3856,7 @@ impl RefLoupeApp {
                 window::get_latest().and_then(window::close)
             }
             PendingUnsavedAction::OpenProject { path, is_recovery } => {
-                self.begin_open_project_file(path, is_recovery)
+                self.begin_open_project_file(path, is_recovery, false)
             }
             PendingUnsavedAction::ClearCanvas => self.execute_clear_canvas(),
         }
@@ -3656,7 +3913,7 @@ impl RefLoupeApp {
                 Some(PendingUnsavedAction::OpenProject { path, is_recovery });
             Task::none()
         } else {
-            self.begin_open_project_file(path, is_recovery)
+            self.begin_open_project_file(path, is_recovery, false)
         }
     }
 
@@ -4251,7 +4508,12 @@ impl RefLoupeApp {
         self.maybe_refresh_drawer_metadata()
     }
 
-    fn begin_open_project_file(&mut self, path: PathBuf, is_recovery: bool) -> Task<Message> {
+    fn begin_open_project_file(
+        &mut self,
+        path: PathBuf,
+        is_recovery: bool,
+        append_to_canvas: bool,
+    ) -> Task<Message> {
         if let Some(prev) = self.active_import_tracker.take() {
             prev.cancel();
         }
@@ -4262,7 +4524,12 @@ impl RefLoupeApp {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("сцена");
-        let tracker = ImportProgressTracker::new(format!("Открытие «{}»...", fname));
+        let phase_prefix = if append_to_canvas {
+            "Добавление"
+        } else {
+            "Открытие"
+        };
+        let tracker = ImportProgressTracker::new(format!("{} «{}»...", phase_prefix, fname));
         self.active_import_tracker = Some(Arc::clone(&tracker));
 
         self.menu_open = false;
@@ -4270,7 +4537,7 @@ impl RefLoupeApp {
         self.slideshow.stop();
         self.mode = WorkspaceMode::Canvas;
         self.canvas_workspace.is_importing = true;
-        self.canvas_workspace.last_status = Some(format!("Загрузка «{}»...", fname));
+        self.canvas_workspace.last_status = Some(format!("{} «{}»...", phase_prefix, fname));
 
         Task::perform(
             async move {
@@ -4293,11 +4560,12 @@ impl RefLoupeApp {
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
-                (import_gen, is_recovery, result)
+                (import_gen, is_recovery, append_to_canvas, result)
             },
-            |(import_gen, is_recovery, result)| Message::ProjectLoaded {
+            |(import_gen, is_recovery, append_to_canvas, result)| Message::ProjectLoaded {
                 import_gen,
                 is_recovery,
+                append_to_canvas,
                 result,
             },
         )
@@ -4338,6 +4606,7 @@ impl RefLoupeApp {
         let storage_mode = self.canvas_workspace.project_storage_mode;
         let pack_opts = LosslessPackOptions {
             strip_metadata: self.project_strip_metadata,
+            max_compression: self.project_max_compression,
         };
         let items = self.canvas_workspace.items.clone();
         let anns = self.canvas_workspace.annotations.clone();
@@ -4643,8 +4912,12 @@ impl RefLoupeApp {
                             ))
                         };
                     }
-                    'c' if modifiers.shift() => {
-                        return self.update(Message::QuickCopyStitchToClipboard);
+                    'c' => {
+                        return if modifiers.shift() {
+                            self.update(Message::QuickCopyStitchToClipboard)
+                        } else {
+                            self.update(Message::CopySelectedToClipboard)
+                        };
                     }
                     '=' if self.mode != WorkspaceMode::Viewer => {
                         self.canvas_workspace
@@ -5224,6 +5497,11 @@ impl RefLoupeApp {
                 .padding([7, 10])
                 .style(menu_item_button)
                 .on_press(Message::OpenProjectDialog),
+            button(text("Добавить сцену на холст...").size(13))
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(menu_item_button)
+                .on_press(Message::AppendProjectDialog),
             button(text("Сохранить сцену (Ctrl+S)").size(13))
                 .width(Length::Fill)
                 .padding([7, 10])
@@ -5250,6 +5528,13 @@ impl RefLoupeApp {
         }
 
         menu_col = menu_col
+            .push(
+                button(text("Копировать (Ctrl+C)").size(13))
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .style(menu_item_button)
+                    .on_press(Message::CopySelectedToClipboard),
+            )
             .push(
                 button(text("Вставить (Ctrl+V)").size(13))
                     .width(Length::Fill)

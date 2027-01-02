@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use image::codecs::bmp::BmpEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::codecs::qoi::QoiEncoder;
 use image::codecs::tga::TgaEncoder;
 use image::codecs::webp::WebPEncoder;
@@ -39,6 +39,10 @@ pub struct LosslessPackOptions {
     /// Удалять скрытый балласт метаданных (`EXIF`, `XMP`, `IPTC`, историю Photoshop) в контейнерах `JPEG/PNG/WebP`
     /// без перекодирования самих пикселей.
     pub strip_metadata: bool,
+    /// Максимальное сжатие (дольше): прогоняет `Zstd-9` даже по уже сжатым `JPEG`/`PNG` и перекодирует `PNG` в `Lossless WebP`.
+    /// По умолчанию `false` — быстрая упаковка без потерь (уже сжатые форматы пишутся напрямую,
+    /// несжатые `BMP/TGA/PSD/TIFF/RAW/SVG` быстро сжимаются `Zstd-3`), ускоряя сохранение в 10–30×.
+    pub max_compression: bool,
 }
 
 /// Результат lossless-упаковки одного ресурса для записи в `.rfb`.
@@ -176,6 +180,14 @@ pub fn encode_rgba_as_lossless_webp(bmp: &RgbaBitmap) -> anyhow::Result<Vec<u8>>
     Ok(out)
 }
 
+/// Быстро кодирует компактное превью (`64 px`) в один проход (`Fast PNG`), не тратя CPU на двойное кодирование.
+pub fn encode_fast_lossless_preview(bmp: &RgbaBitmap) -> anyhow::Result<Vec<u8>> {
+    let mut png_bytes = Vec::with_capacity(2048);
+    PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, PngFilterType::Sub)
+        .write_image(&bmp.rgba, bmp.width, bmp.height, ColorType::Rgba8.into())?;
+    Ok(png_bytes)
+}
+
 /// Кодирует компактное превью (`64 px`) в самый экономный lossless-формат (`Lossless WebP` vs `PNG`).
 pub fn encode_compact_lossless_preview(bmp: &RgbaBitmap) -> anyhow::Result<Vec<u8>> {
     let mut png_bytes = Vec::new();
@@ -193,6 +205,15 @@ pub fn encode_compact_lossless_preview(bmp: &RgbaBitmap) -> anyhow::Result<Vec<u
     }
 
     Ok(png_bytes)
+}
+
+/// Возвращает `true` для форматов, которые уже используют встроенное сжатие (`JPG/PNG/WebP/GIF/AVIF/HEIC/SVGZ`).
+/// В быстром режиме они записываются напрямую без затратного пережатия `Zstd-9` / `Lossless WebP`.
+fn is_already_compressed_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "heic" | "heif" | "svgz"
+    )
 }
 
 fn try_transcode_raster_to_lossless_webp(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -236,6 +257,45 @@ pub fn pack_lossless_bytes(
         Cow::Borrowed(raw)
     };
 
+    // Быстрый режим по умолчанию (`!opts.max_compression`):
+    // - уже сжатые форматы (`JPG/PNG/WebP/GIF/AVIF/HEIC/SVGZ`) пишутся напрямую без пережатия (0% нагрузки на CPU);
+    // - несжатые и тяжёлые (`BMP/TGA/PSD/TIFF/RAW/SVG`) быстро жмутся `Zstd-3` (~400–500 МБ/с на ядро).
+    if !opts.max_compression {
+        if is_already_compressed_image_ext(&ext) {
+            let best_data = working.into_owned();
+            let stored_size = best_data.len() as u64;
+            return PackedLosslessAsset {
+                compression: COMP_NONE,
+                data: best_data,
+                original_size,
+                stored_size,
+            };
+        }
+
+        if let Ok(zstd_bytes) = zstd::encode_all(Cursor::new(working.as_ref()), 3) {
+            if is_meaningfully_smaller(zstd_bytes.len(), working.len()) {
+                let stored_size = zstd_bytes.len() as u64;
+                return PackedLosslessAsset {
+                    compression: COMP_ZSTD,
+                    data: zstd_bytes,
+                    original_size,
+                    stored_size,
+                };
+            }
+        }
+
+        let best_data = working.into_owned();
+        let stored_size = best_data.len() as u64;
+        return PackedLosslessAsset {
+            compression: COMP_NONE,
+            data: best_data,
+            original_size,
+            stored_size,
+        };
+    }
+
+    // Режим максимального сжатия (`opts.max_compression == true`):
+    // «битва алгоритмов» — `Zstd-9`/`Zstd-6` + `Lossless WebP` для статичных 8-битных растров.
     let mut best_comp: &'static str = COMP_NONE;
     let mut best_data: Vec<u8> = working.as_ref().to_vec();
 
@@ -277,8 +337,24 @@ pub fn pack_lossless_bytes(
     }
 }
 
-/// Упаковывает RGBA8-буфер из буфера обмена в самый компактный lossless-контейнер (`Lossless WebP` vs `PNG`).
-pub fn pack_lossless_bitmap(bmp: &RgbaBitmap) -> anyhow::Result<PackedLosslessAsset> {
+/// Упаковывает RGBA8-буфер из буфера обмена с учётом выбранного режима сжатия.
+pub fn pack_lossless_bitmap_with_options(
+    bmp: &RgbaBitmap,
+    max_compression: bool,
+) -> anyhow::Result<PackedLosslessAsset> {
+    if !max_compression {
+        let mut png_bytes = Vec::new();
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, PngFilterType::Sub)
+            .write_image(&bmp.rgba, bmp.width, bmp.height, ColorType::Rgba8.into())?;
+        let original_size = png_bytes.len() as u64;
+        return Ok(PackedLosslessAsset {
+            compression: COMP_NONE,
+            data: png_bytes,
+            original_size,
+            stored_size: original_size,
+        });
+    }
+
     let mut png_bytes = Vec::new();
     PngEncoder::new(&mut png_bytes).write_image(
         &bmp.rgba,
@@ -306,6 +382,11 @@ pub fn pack_lossless_bitmap(bmp: &RgbaBitmap) -> anyhow::Result<PackedLosslessAs
         original_size,
         stored_size: original_size,
     })
+}
+
+/// Упаковывает RGBA8-буфер из буфера обмена в самый компактный lossless-контейнер (`Lossless WebP` vs `PNG`).
+pub fn pack_lossless_bitmap(bmp: &RgbaBitmap) -> anyhow::Result<PackedLosslessAsset> {
+    pack_lossless_bitmap_with_options(bmp, true)
 }
 
 /// Распаковывает встроенный в `.rfb` ресурс для мгновенной работы внутри RefLoupe.
@@ -645,15 +726,34 @@ mod tests {
         bloated_jpg.extend_from_slice(bloat_bytes);
         bloated_jpg.extend_from_slice(&clean_jpg[2..]);
 
-        // 1. Без удаления метаданных: zstd сжимает текстовый XMP-балласт и восстанавливает JPG бит-в-бит!
-        let keep_meta = pack_lossless_bytes(&bloated_jpg, "jpg", LosslessPackOptions { strip_metadata: false });
+        // 1. В быстром режиме по умолчанию JPEG не пережимается Zstd (мгновенное сохранение бит-в-бит)
+        let fast_keep = pack_lossless_bytes(&bloated_jpg, "jpg", LosslessPackOptions::default());
+        assert_eq!(fast_keep.compression, COMP_NONE);
+        assert_eq!(fast_keep.data, bloated_jpg);
+
+        // 2. В режиме максимального сжатия без удаления метаданных: zstd сжимает текстовый XMP-балласт бит-в-бит!
+        let keep_meta = pack_lossless_bytes(
+            &bloated_jpg,
+            "jpg",
+            LosslessPackOptions {
+                strip_metadata: false,
+                max_compression: true,
+            },
+        );
         assert_eq!(keep_meta.compression, COMP_ZSTD);
         assert!(keep_meta.stored_size < keep_meta.original_size / 3);
         let unpacked_keep = unpack_lossless_asset(keep_meta.compression, keep_meta.data, "jpg").unwrap();
         assert_eq!(unpacked_keep.bytes, bloated_jpg);
 
-        // 2. С удалением скрытых метаданных: XMP вырезается без перекодирования пикселей!
-        let stripped = pack_lossless_bytes(&bloated_jpg, "jpg", LosslessPackOptions { strip_metadata: true });
+        // 3. С удалением скрытых метаданных: XMP вырезается без перекодирования пикселей (даже в быстром режиме)!
+        let stripped = pack_lossless_bytes(
+            &bloated_jpg,
+            "jpg",
+            LosslessPackOptions {
+                strip_metadata: true,
+                max_compression: false,
+            },
+        );
         assert!(stripped.stored_size < bloated_jpg.len() as u64 / 4);
         let unpacked_strip = unpack_lossless_asset(stripped.compression, stripped.data, "jpg").unwrap();
         let px_orig = image::load_from_memory(&bloated_jpg).unwrap().to_rgba8();
@@ -680,7 +780,14 @@ mod tests {
         iccp_png.extend_from_slice(&png[33..]);
 
         assert!(!png_is_safe_for_lossless_webp(&iccp_png, true));
-        let packed = pack_lossless_bytes(&iccp_png, "png", LosslessPackOptions { strip_metadata: false });
+        let packed = pack_lossless_bytes(
+            &iccp_png,
+            "png",
+            LosslessPackOptions {
+                strip_metadata: false,
+                max_compression: true,
+            },
+        );
         assert_ne!(packed.compression, COMP_WEBP_LOSSLESS);
     }
 
