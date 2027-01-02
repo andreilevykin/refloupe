@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, SystemTime};
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
@@ -200,25 +201,54 @@ impl Drop for RfbSqliteBacking {
     }
 }
 
-/// Удаляет при запуске программы осиротевшие временные базы `refloupe_pur2_<other_pid>_*.sqlite`
-/// от предыдущих аварийно завершённых сеансов, не трогая файлы текущего процесса.
-pub fn cleanup_stale_pur2_temp_files() {
-    let my_prefix = format!("refloupe_pur2_{}_", std::process::id());
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return;
+/// Порог возраста временных SQLite-баз PureRef 2.x при очистке на старте (6 часов):
+/// гарантирует, что запуск второго окна RefLoupe не удалит активную базу соседнего живого окна.
+const STALE_PUR2_FILE_AGE_SECS: u64 = 6 * 3600;
+
+fn cleanup_stale_pur2_temp_files_in_dir(dir: &Path, my_pid: u32, max_age: Duration) -> usize {
+    let my_prefix = format!("refloupe_pur2_{}_", my_pid);
+    let now = SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
     };
+    let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with("refloupe_pur2_")
-            && name_str.ends_with(".sqlite")
-            && !name_str.starts_with(&my_prefix)
+        if !name_str.starts_with("refloupe_pur2_")
+            || !name_str.ends_with(".sqlite")
+            || name_str.starts_with(&my_prefix)
         {
-            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        let is_old = if max_age.is_zero() {
+            true
+        } else {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .map(|age| age >= max_age)
+                .unwrap_or(false)
+        };
+        if is_old && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
         }
     }
+    removed
+}
+
+/// Удаляет при запуске программы осиротевшие временные базы `refloupe_pur2_<other_pid>_*.sqlite`
+/// старше 6 часов от аварийно завершённых сеансов, не трогая активные файлы текущего и соседних окон.
+pub fn cleanup_stale_pur2_temp_files() {
+    let _ = cleanup_stale_pur2_temp_files_in_dir(
+        &std::env::temp_dir(),
+        std::process::id(),
+        Duration::from_secs(STALE_PUR2_FILE_AGE_SECS),
+    );
 }
 
 #[derive(Clone)]
@@ -746,5 +776,41 @@ mod tests {
         // Файл проекта .rfb остаётся на диске (в отличие от временного Pur2SqliteBacking)
         assert!(tmp_path.exists());
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_cleanup_stale_pur2_preserves_fresh_files_of_sibling_windows() {
+        let dir = std::env::temp_dir().join(format!(
+            "refloupe_pur2_cleanup_guard_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let my_pid = std::process::id();
+        let sibling_pid = my_pid.wrapping_add(99_991);
+        let my_file = dir.join(format!("refloupe_pur2_{}_1.sqlite", my_pid));
+        let sibling_file = dir.join(format!("refloupe_pur2_{}_1.sqlite", sibling_pid));
+        std::fs::write(&my_file, b"mine").unwrap();
+        std::fs::write(&sibling_file, b"sibling").unwrap();
+
+        // С порогом 6 часов свежий файл параллельно открытого соседнего окна НЕ удаляется!
+        let removed_fresh = cleanup_stale_pur2_temp_files_in_dir(
+            &dir,
+            my_pid,
+            Duration::from_secs(STALE_PUR2_FILE_AGE_SECS),
+        );
+        assert_eq!(removed_fresh, 0);
+        assert!(my_file.exists());
+        assert!(sibling_file.exists());
+
+        // При истечении порога удаляется только чужой файл, а файл текущего процесса остаётся нетронутым
+        let removed_expired =
+            cleanup_stale_pur2_temp_files_in_dir(&dir, my_pid, Duration::ZERO);
+        assert_eq!(removed_expired, 1);
+        assert!(my_file.exists());
+        assert!(!sibling_file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

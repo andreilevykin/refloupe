@@ -268,6 +268,16 @@ impl CanvasWorkspace {
             .has_pending_visible_tiles(&self.items, vis_min, vis_max, self.camera.zoom)
     }
 
+    /// Сбрасывает незавершённые флаги фоновой загрузки текстур у всех карточек
+    /// (вызывается при смене `canvas_scene_generation`, чтобы серые заглушки не застревали навсегда).
+    pub fn reset_inflight_lod_flags(&mut self) {
+        for item in &mut self.items {
+            item.thumb_256_loading = false;
+            item.preview_1024_loading = false;
+            item.full_res_loading = false;
+        }
+    }
+
     pub fn mark_revision_saved(&mut self, saved_rev: u64) -> bool {
         self.saved_revision = saved_rev;
         self.is_dirty = self.edit_revision != self.saved_revision;
@@ -509,6 +519,7 @@ impl CanvasWorkspace {
 
         sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
         self.rebuild_dedup_registry_from_current_items();
+        self.camera.clear_focus_memory();
         self.tile_cache.invalidate_all_layout();
         self.tile_cache.ensure_spatial_index(&self.items);
 
@@ -624,6 +635,7 @@ impl CanvasWorkspace {
 
         self.cleanup_singleton_groups();
         self.rebuild_dedup_registry_from_current_items();
+        self.camera.clear_focus_memory();
         self.tile_cache.invalidate_all_layout();
         self.tile_cache.ensure_spatial_index(&self.items);
 
@@ -723,13 +735,14 @@ impl CanvasWorkspace {
     }
 
     pub fn clear_active_drag_guides(&mut self) {
-        if !self.drag_initial_positions.is_empty() {
+        if !self.drag_initial_positions.is_empty() || !self.drag_initial_sizes.is_empty() {
             self.tile_cache.invalidate_all_layout();
         }
         self.active_snap_guides.clear();
         self.active_gap_indicators.clear();
         self.drag_snap_index = None;
         self.drag_initial_positions.clear();
+        self.drag_initial_sizes.clear();
         self.drag_initial_annotations.clear();
         self.drag_initial_group_aabb = None;
         self.active_draft_preview = None;
@@ -1642,6 +1655,10 @@ impl CanvasWorkspace {
             added += 1;
         }
 
+        self.camera.clear_focus_memory();
+        self.tile_cache.invalidate_all_layout();
+        self.tile_cache.ensure_spatial_index(&self.items);
+
         if was_empty || focus_after_insert {
             self.fit_all_or_selection(true);
         }
@@ -1677,6 +1694,8 @@ impl CanvasWorkspace {
         self.camera.clear_focus_memory();
 
         self.rebuild_dedup_registry_from_current_items();
+        self.tile_cache.invalidate_all_layout();
+        self.tile_cache.ensure_spatial_index(&self.items);
 
         self.last_status = Some(format!(
             "Удалено с холста: {} (Ctrl+Z — вернуть · исходные файлы сохранены)",
@@ -1693,9 +1712,9 @@ impl CanvasWorkspace {
             if item.missing_source {
                 continue;
             }
-            if item.dedup_fp.visual_phash.is_none() {
+            if item.dedup_fp.visual_phash.is_none() && !item.lod.is_placeholder {
                 let bmp = &item.lod.thumb_bmp;
-                if bmp.width > 0 && bmp.height > 0 {
+                if bmp.width > 1 && bmp.height > 1 {
                     item.dedup_fp.visual_phash =
                         Some(compute_dct_phash(&bmp.rgba, bmp.width, bmp.height));
                 }
@@ -1728,9 +1747,9 @@ impl CanvasWorkspace {
                     item.dedup_fp.exact_hash = Some(compute_blake3(&raw));
                 }
             }
-            if item.dedup_fp.visual_phash.is_none() {
+            if item.dedup_fp.visual_phash.is_none() && !item.lod.is_placeholder {
                 let bmp = &item.lod.thumb_bmp;
-                if bmp.width > 0 && bmp.height > 0 {
+                if bmp.width > 1 && bmp.height > 1 {
                     item.dedup_fp.visual_phash =
                         Some(compute_dct_phash(&bmp.rgba, bmp.width, bmp.height));
                 }
@@ -1756,6 +1775,9 @@ impl CanvasWorkspace {
         self.cleanup_singleton_groups();
         bake_orphaned_arrow_endpoints(&mut self.annotations, &self.items);
         self.dedup_registry = Arc::new(fresh_reg);
+        self.camera.clear_focus_memory();
+        self.tile_cache.invalidate_all_layout();
+        self.tile_cache.ensure_spatial_index(&self.items);
 
         self.last_status = Some(format!(
             "Убрано дубликатов с холста: {} (Ctrl+Z — вернуть)",
@@ -1973,6 +1995,9 @@ impl CanvasWorkspace {
         sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
 
         if changed {
+            self.camera.clear_focus_memory();
+            self.tile_cache.invalidate_all_layout();
+            self.tile_cache.ensure_spatial_index(&self.items);
             let pending_placeholders = self.items.iter().filter(|it| it.lod.is_placeholder).count();
             let pending_note = if pending_placeholders > 0 {
                 format!(" · ещё догружаются: {}", pending_placeholders)
@@ -2731,6 +2756,7 @@ impl CanvasWorkspace {
                     item.set_size_proportional(new_pos, new_size);
                 }
                 sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
+                self.tile_cache.invalidate_all_layout();
                 true
             }
             CanvasWidgetEvent::ResizeGroup {
@@ -2774,6 +2800,7 @@ impl CanvasWorkspace {
                     }
                 }
                 sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
+                self.tile_cache.invalidate_all_layout();
                 true
             }
             CanvasWidgetEvent::ResizeAnnotation {
@@ -2806,6 +2833,10 @@ impl CanvasWorkspace {
                     item.set_rotation_snapped(angle_deg, snap_45, fast_drag);
                 }
                 sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
+                if !fast_drag {
+                    self.tile_cache.invalidate_all_layout();
+                    self.tile_cache.ensure_spatial_index(&self.items);
+                }
                 !fast_drag
             }
             CanvasWidgetEvent::UpdateInteractiveCrop {
@@ -2823,6 +2854,10 @@ impl CanvasWorkspace {
                     item.apply_interactive_crop(new_crop_uv, uncropped_origin, fast_drag);
                 }
                 sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
+                if !fast_drag {
+                    self.tile_cache.invalidate_all_layout();
+                    self.tile_cache.ensure_spatial_index(&self.items);
+                }
                 !fast_drag
             }
             CanvasWidgetEvent::UpdateDraftPreview(preview) => {
@@ -3055,6 +3090,8 @@ impl CanvasWorkspace {
             CanvasWidgetEvent::EndInteractiveDrag => {
                 self.clear_active_drag_guides();
                 sync_attached_arrow_fallbacks(&mut self.annotations, &self.items);
+                self.tile_cache.invalidate_all_layout();
+                self.tile_cache.ensure_spatial_index(&self.items);
                 true
             }
             CanvasWidgetEvent::ExitCropMode => {
@@ -3899,5 +3936,78 @@ mod step3_order_tests {
         assert!(ws.items[1].flip_y);
         assert!(ws.items[0].group_id.is_some());
         assert_eq!(ws.items[0].group_id, ws.items[1].group_id);
+    }
+
+    #[test]
+    fn test_placeholder_items_do_not_get_shared_gray_phash_on_merge_or_dedup() {
+        let mut ws = CanvasWorkspace::new();
+        let ph_lod = Arc::new(crate::io::formats::build_placeholder_lod());
+
+        // Имитируем добавление 2-го крупного `.pur` с ленивыми серыми заглушками `1×1`
+        let incoming_items: Vec<CanvasItem> = (1..=3u64)
+            .map(|id| {
+                CanvasItem::new(
+                    id,
+                    MediaSource::DiskFile(PathBuf::from(format!("nonexistent_lazy_{}.jpg", id))),
+                    Vec2::new(id as f32 * 220.0, 0.0),
+                    Vec2::new(200.0, 150.0),
+                    (1920, 1080),
+                    500_000,
+                    id as i64,
+                    Arc::clone(&ph_lod),
+                )
+            })
+            .collect();
+
+        let incoming = LoadedProjectScene {
+            project_path: None,
+            storage_mode: ProjectStorageMode::EmbedAll,
+            items: incoming_items,
+            annotations: Vec::new(),
+            camera_offset: Vec2::ZERO,
+            camera_zoom: 1.0,
+            dedup_mode: DedupMode::ExactAndVisual,
+            dedup_registry: DedupRegistry::new(),
+            magnetic_snap_enabled: true,
+            status_summary: "lazy pur".to_string(),
+        };
+
+        ws.dedup_mode = DedupMode::ExactAndVisual;
+        ws.merge_loaded_project(incoming);
+        assert_eq!(ws.items.len(), 3);
+        // Ни одна серая заглушка 1×1 не должна получить ложный общий `visual_phash`
+        for it in &ws.items {
+            assert_eq!(it.dedup_fp.visual_phash, None);
+        }
+        // Команда «Убрать дубликаты» не должна удалять незагруженные серые заглушки как дубли друг друга!
+        assert_eq!(ws.deduplicate_existing_items(), 0);
+        assert_eq!(ws.items.len(), 3);
+    }
+
+    #[test]
+    fn test_reset_inflight_lod_flags_unblocks_stuck_placeholders() {
+        let mut ws = CanvasWorkspace::new();
+        let ph_lod = Arc::new(crate::io::formats::build_placeholder_lod());
+        let mut item = CanvasItem::new(
+            1,
+            MediaSource::DiskFile(PathBuf::from("stuck.jpg")),
+            Vec2::ZERO,
+            Vec2::new(200.0, 200.0),
+            (1000, 1000),
+            120_000,
+            1,
+            ph_lod,
+        );
+        // Имитируем отменённую фоновую пачку, оставившую флаги `*_loading = true`
+        item.thumb_256_loading = true;
+        item.preview_1024_loading = true;
+        item.full_res_loading = true;
+        ws.items.push(item);
+
+        assert!(!ws.has_pending_placeholder_lods());
+        ws.reset_inflight_lod_flags();
+        assert!(ws.has_pending_placeholder_lods());
+        assert!(!ws.items[0].preview_1024_loading);
+        assert!(!ws.items[0].full_res_loading);
     }
 }

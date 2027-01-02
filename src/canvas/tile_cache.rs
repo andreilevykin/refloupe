@@ -113,6 +113,7 @@ impl RTreeObject for SpatialBoardItem {
 #[derive(Debug, Clone)]
 pub struct CachedOverviewTile {
     pub handle: Handle,
+    pub geometry_revision: u64,
     pub built_revision: u64,
     pub had_placeholders: bool,
     pub last_used_tick: u64,
@@ -130,12 +131,35 @@ pub struct RenderOverviewTile {
 /// Полный план отрисовки тайловой подложки для текущего кадра.
 #[derive(Debug, Default)]
 pub struct OverviewTileRenderPlan {
-    /// Более грубые родительские тайлы (рисуются первым слоем, чтобы не было дыр и миганий при зуме).
+    /// Более грубые родительские тайлы (рисуются только там, где ещё нет ни одного дочернего `exact_tile`,
+    /// чтобы прозрачный фон новых тайлов никогда не смешивался со старой подложкой).
     pub mip_fallbacks: Vec<RenderOverviewTile>,
-    /// Точные тайлы текущего уровня масштаба (рисуются поверх Mip-подложки).
+    /// Точные тайлы текущего уровня масштаба.
     pub exact_tiles: Vec<RenderOverviewTile>,
-    /// Есть ли в видимой области тайлы без единого готового покрытия (тогда под ними рисуются быстрые цветные плашки).
+    /// Мировые границы клеток текущего уровня без покрытия (`exact_tiles` и `mip_fallbacks`),
+    /// для которых временно рисуются мгновенные цветные плашки актуальных позиций.
+    pub uncovered_cells: Vec<(Vec2, Vec2)>,
+    /// Есть ли в видимой области непокрытые клетки (удобный флаг поверх `uncovered_cells`).
     pub has_uncovered_regions: bool,
+}
+
+impl OverviewTileRenderPlan {
+    /// Возвращает `true`, если точка `world_pt` попадает в ещё не запечённую клетку тайловой сетки.
+    #[inline]
+    pub fn contains_uncovered_point(&self, world_pt: Vec2) -> bool {
+        if !self.has_uncovered_regions {
+            return false;
+        }
+        if self.uncovered_cells.is_empty() {
+            return true;
+        }
+        self.uncovered_cells.iter().any(|(umin, umax)| {
+            world_pt.x >= umin.x
+                && world_pt.x <= umax.x
+                && world_pt.y >= umin.y
+                && world_pt.y <= umax.y
+        })
+    }
 }
 
 /// Лёгкий снимок карточки для потокобезопасного запекания одного тайла `512×512` в фоне (`Arc::clone`, 0 копий пикселей).
@@ -158,6 +182,7 @@ pub struct TileBakeJob {
     pub key: TileKey,
     pub world_origin: Vec2,
     pub world_size: f32,
+    pub geometry_revision: u64,
     pub target_revision: u64,
     pub is_light_theme: bool,
     pub items: Vec<TileBakeItem>,
@@ -167,6 +192,7 @@ pub struct TileBakeJob {
 #[derive(Debug, Clone)]
 pub struct TileBakeResult {
     pub key: TileKey,
+    pub geometry_revision: u64,
     pub target_revision: u64,
     pub handle: Handle,
     pub had_placeholders: bool,
@@ -180,14 +206,17 @@ pub struct OverviewTileCache {
     spatial_built_for_revision: u64,
     spatial_item_count: usize,
 
-    /// Глобальная ревизия раскладки (инкрементируется при загрузке, Undo/Redo, перемещении, удалении, трансформациях).
-    layout_revision: u64,
-    /// Индивидуальные ревизии грязных тайлов (при точечной подгрузке превью или локальной правке старый тайл остаётся на экране, пока печётся новый).
+    /// Ревизия геометрии/состава холста (растёт при загрузке, слиянии `.pur`/`.rfb`, сортировке, перемещении, ресайзе, обрезке, удалении, Undo/Redo).
+    /// Любые тайлы от предыдущей `geometry_revision` немедленно сбрасываются и никогда не принимаются из фона.
+    geometry_revision: u64,
+    /// Ревизия пиксельного содержимого тайлов (растёт и при смене геометрии, и при точечной подгрузке 64px-превью без пересборки R-дерева).
+    content_revision: u64,
+    /// Индивидуальные ревизии грязных тайлов (при точечной подгрузке 64px-превью старый тайл остаётся на экране, пока печётся новый).
     dirty_tiles: HashMap<TileKey, u64>,
     /// Все запечённые тайлы по ключу `(level, tx, ty)`.
     tiles: HashMap<TileKey, CachedOverviewTile>,
-    /// Тайлы, которые прямо сейчас пекутся в фоновом пуле (чтобы не дублировать работу).
-    in_flight: HashSet<TileKey>,
+    /// Тайлы, которые прямо сейчас пекутся в фоновом пуле (`TileKey -> target_revision`).
+    in_flight: HashMap<TileKey, u64>,
     /// Счётчик обращений для LRU-вытеснения старых тайлов сверх `MAX_CACHED_TILES`.
     lru_clock: u64,
     /// Тема, под которую запечены заглушки тайлов (при смене тёмной/светлой темы перепекаем только тайлы с заглушками).
@@ -206,10 +235,11 @@ impl OverviewTileCache {
             spatial_tree: RTree::new(),
             spatial_built_for_revision: u64::MAX,
             spatial_item_count: 0,
-            layout_revision: 1,
+            geometry_revision: 1,
+            content_revision: 1,
             dirty_tiles: HashMap::new(),
             tiles: HashMap::new(),
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
             lru_clock: 0,
             last_light_theme: None,
         }
@@ -220,31 +250,37 @@ impl OverviewTileCache {
         self.spatial_tree = RTree::new();
         self.spatial_built_for_revision = u64::MAX;
         self.spatial_item_count = 0;
-        self.layout_revision = self.layout_revision.wrapping_add(1).max(1);
+        self.geometry_revision = self.geometry_revision.wrapping_add(1).max(1);
+        self.content_revision = self.content_revision.wrapping_add(1).max(1);
         self.dirty_tiles.clear();
         self.tiles.clear();
         self.in_flight.clear();
     }
 
-    /// Инвалидирует пространственный индекс и помечает все существующие тайлы устаревшими
-    /// (не удаляя их текстуры мгновенно, чтобы во время перепекания не было мигания).
+    /// Жёстко инвалидирует пространственный индекс и сбрасывает ВСЕ обзорные тайлы на ВСЕХ уровнях зума.
+    /// Вызывается при любом изменении раскладки/геометрии (слияние `.pur`/`.rfb`, сортировка по цвету,
+    /// перемещение, ресайз, поворот, обрезка, удаление, Undo/Redo), чтобы при отдалении никогда не
+    /// всплывали старые позиции картинок и «острова-призраки».
     pub fn invalidate_all_layout(&mut self) {
-        self.layout_revision = self.layout_revision.wrapping_add(1).max(1);
+        self.geometry_revision = self.geometry_revision.wrapping_add(1).max(1);
+        self.content_revision = self.content_revision.wrapping_add(1).max(1);
         self.spatial_built_for_revision = u64::MAX;
-        let rev = self.layout_revision;
-        for &k in self.tiles.keys() {
-            self.dirty_tiles.insert(k, rev);
-        }
+        self.tiles.clear();
+        self.dirty_tiles.clear();
+        self.in_flight.clear();
     }
 
-    /// Точечно помечает устаревшими только те кэшированные тайлы, которые пересекаются с мировой областью `(min, max)`
-    /// (используется при фоновой подгрузке превью `64 px` или локальном редактировании одной карточки).
+    /// Точечно помечает устаревшими только те кэшированные тайлы, которые пересекаются с мировой областью `(min, max)`:
+    /// - при `layout_changed == true` выполняет полный сброс геометрии (`invalidate_all_layout`);
+    /// - при `layout_changed == false` (фоновая подгрузка 64px превью на неподвижной карточке) не трогает
+    ///   R-дерево и плавно заменяет только задетые тайлы без мигания.
     pub fn invalidate_world_rect(&mut self, min: Vec2, max: Vec2, layout_changed: bool) {
-        self.layout_revision = self.layout_revision.wrapping_add(1).max(1);
         if layout_changed {
-            self.spatial_built_for_revision = u64::MAX;
+            self.invalidate_all_layout();
+            return;
         }
-        let rev = self.layout_revision;
+        self.content_revision = self.content_revision.wrapping_add(1).max(1);
+        let rev = self.content_revision;
         for &key in self.tiles.keys() {
             let (tmin, tmax) = key.world_bounds();
             if tmax.x >= min.x && tmin.x <= max.x && tmax.y >= min.y && tmin.y <= max.y {
@@ -255,7 +291,7 @@ impl OverviewTileCache {
 
     /// Гарантирует актуальность пространственного индекса `rstar` для списка карточек `items`.
     pub fn ensure_spatial_index(&mut self, items: &[CanvasItem]) {
-        if self.spatial_built_for_revision == self.layout_revision
+        if self.spatial_built_for_revision == self.geometry_revision
             && self.spatial_item_count == items.len()
         {
             return;
@@ -273,7 +309,7 @@ impl OverviewTileCache {
             })
             .collect();
         self.spatial_tree = RTree::bulk_load(nodes);
-        self.spatial_built_for_revision = self.layout_revision;
+        self.spatial_built_for_revision = self.geometry_revision;
         self.spatial_item_count = items.len();
     }
 
@@ -282,7 +318,7 @@ impl OverviewTileCache {
         if items.is_empty() {
             return Vec::new();
         }
-        if self.spatial_built_for_revision != self.layout_revision
+        if self.spatial_built_for_revision != self.geometry_revision
             || self.spatial_item_count != items.len()
         {
             return items
@@ -306,7 +342,7 @@ impl OverviewTileCache {
         if items.is_empty() {
             return 0;
         }
-        if self.spatial_built_for_revision != self.layout_revision
+        if self.spatial_built_for_revision != self.geometry_revision
             || self.spatial_item_count != items.len()
         {
             return items
@@ -321,7 +357,7 @@ impl OverviewTileCache {
             .count()
     }
 
-    /// Строит план отрисовки тайлов для текущего вида камеры (`exact_tiles` + `mip_fallbacks` без дыр).
+    /// Строит план отрисовки тайлов для текущего вида камеры (`exact_tiles` + неперекрывающиеся `mip_fallbacks`).
     pub fn build_render_plan(
         &self,
         vis_min: Vec2,
@@ -336,33 +372,53 @@ impl OverviewTileCache {
             return OverviewTileRenderPlan {
                 mip_fallbacks: Vec::new(),
                 exact_tiles: Vec::new(),
+                uncovered_cells: Vec::new(),
                 has_uncovered_regions: true,
             };
         }
 
         let mut plan = OverviewTileRenderPlan::default();
-        let mut seen_fallbacks: HashSet<TileKey> = HashSet::new();
+        let mut missing_keys: Vec<TileKey> = Vec::new();
+        // Запоминаем всех предков уже готовых `exact_tiles`, чтобы никогда не подкладывать
+        // грубый родительский `mip_fallback` под прозрачные участки готового дочернего тайла.
+        let mut blocked_ancestors: HashSet<TileKey> = HashSet::new();
 
         for ty in ty_min..=ty_max {
             for tx in tx_min..=tx_max {
                 let key = TileKey { level, tx, ty };
                 if let Some(entry) = self.tiles.get(&key) {
-                    let (origin, _) = key.world_bounds();
-                    plan.exact_tiles.push(RenderOverviewTile {
-                        key,
-                        world_origin: origin,
-                        world_size: TileKey::tile_world_size(level),
-                        handle: entry.handle.clone(),
-                    });
+                    if entry.geometry_revision == self.geometry_revision {
+                        let (origin, _) = key.world_bounds();
+                        plan.exact_tiles.push(RenderOverviewTile {
+                            key,
+                            world_origin: origin,
+                            world_size: TileKey::tile_world_size(level),
+                            handle: entry.handle.clone(),
+                        });
+                        let mut anc = key;
+                        for _ in 0..4 {
+                            anc = anc.parent();
+                            blocked_ancestors.insert(anc);
+                        }
+                        continue;
+                    }
+                }
+                missing_keys.push(key);
+            }
+        }
+
+        let mut seen_fallbacks: HashSet<TileKey> = HashSet::new();
+        for key in missing_keys {
+            // Ищем ближайшего актуального родителя (1..=4 уровня выше), не перекрывающего ни один `exact_tile`
+            let mut found_mip = false;
+            let mut cur = key;
+            for _ in 0..4 {
+                cur = cur.parent();
+                if blocked_ancestors.contains(&cur) {
                     continue;
                 }
-
-                // Ищем ближайшего готового родителя (на 1..=4 уровня выше) для бесшовной Mip-подложки
-                let mut found_mip = false;
-                let mut cur = key;
-                for _ in 0..4 {
-                    cur = cur.parent();
-                    if let Some(parent_entry) = self.tiles.get(&cur) {
+                if let Some(parent_entry) = self.tiles.get(&cur) {
+                    if parent_entry.geometry_revision == self.geometry_revision {
                         if seen_fallbacks.insert(cur) {
                             let (p_origin, _) = cur.world_bounds();
                             plan.mip_fallbacks.push(RenderOverviewTile {
@@ -376,10 +432,11 @@ impl OverviewTileCache {
                         break;
                     }
                 }
+            }
 
-                if !found_mip {
-                    plan.has_uncovered_regions = true;
-                }
+            if !found_mip {
+                plan.uncovered_cells.push(key.world_bounds());
+                plan.has_uncovered_regions = true;
             }
         }
 
@@ -387,14 +444,19 @@ impl OverviewTileCache {
     }
 
     fn tile_needs_bake(&self, key: TileKey) -> bool {
-        if self.in_flight.contains(&key) {
-            return false;
-        }
         match self.tiles.get(&key) {
-            None => true,
+            None => !self.in_flight.contains_key(&key),
             Some(entry) => {
+                if entry.geometry_revision < self.geometry_revision {
+                    return !self.in_flight.contains_key(&key);
+                }
                 if let Some(&dirty_rev) = self.dirty_tiles.get(&key) {
                     entry.built_revision < dirty_rev
+                        && self
+                            .in_flight
+                            .get(&key)
+                            .copied()
+                            .map_or(true, |flight_rev| flight_rev < dirty_rev)
                 } else {
                     false
                 }
@@ -425,6 +487,10 @@ impl OverviewTileCache {
             for tx in tx_min..=tx_max {
                 let key = TileKey { level, tx, ty };
                 if self.tile_needs_bake(key) {
+                    // Если тайл уже лежит в кэше и помечен грязным — его нужно обработать даже при 0 карточках (чтобы удалить)
+                    if self.tiles.contains_key(&key) {
+                        return true;
+                    }
                     let (tmin, tmax) = key.world_bounds();
                     if self.count_visible_items(items, tmin, tmax) > 0 {
                         return true;
@@ -450,8 +516,8 @@ impl OverviewTileCache {
 
         if self.last_light_theme != Some(is_light_theme) {
             self.last_light_theme = Some(is_light_theme);
-            let rev = self.layout_revision.wrapping_add(1).max(1);
-            self.layout_revision = rev;
+            let rev = self.content_revision.wrapping_add(1).max(1);
+            self.content_revision = rev;
             for (&k, entry) in &self.tiles {
                 if entry.had_placeholders {
                     self.dirty_tiles.insert(k, rev);
@@ -536,13 +602,14 @@ impl OverviewTileCache {
                 .dirty_tiles
                 .get(&key)
                 .copied()
-                .unwrap_or(self.layout_revision)
-                .max(self.layout_revision);
-            self.in_flight.insert(key);
+                .unwrap_or(self.content_revision)
+                .max(self.content_revision);
+            self.in_flight.insert(key, target_rev);
             jobs.push(TileBakeJob {
                 key,
                 world_origin: tmin,
                 world_size: TileKey::tile_world_size(key.level),
+                geometry_revision: self.geometry_revision,
                 target_revision: target_rev,
                 is_light_theme,
                 items: bake_items,
@@ -553,8 +620,24 @@ impl OverviewTileCache {
     }
 
     /// Принимает готовый запечённый тайл из фонового потока и при необходимости вытесняет старые по LRU.
+    /// Запоздалые тайлы от устаревшей `geometry_revision` (до сортировки / слияния `.pur` / перемещения)
+    /// отбрасываются немедленно и никогда не перезаписывают свежую раскладку.
     pub fn apply_baked_tile(&mut self, result: TileBakeResult) {
-        self.in_flight.remove(&result.key);
+        if self.in_flight.get(&result.key).copied() == Some(result.target_revision) {
+            self.in_flight.remove(&result.key);
+        }
+
+        if result.geometry_revision < self.geometry_revision {
+            return;
+        }
+        if let Some(existing) = self.tiles.get(&result.key) {
+            if existing.geometry_revision == result.geometry_revision
+                && existing.built_revision > result.target_revision
+            {
+                return;
+            }
+        }
+
         self.lru_clock = self.lru_clock.wrapping_add(1);
         let tick = self.lru_clock;
 
@@ -568,6 +651,7 @@ impl OverviewTileCache {
             result.key,
             CachedOverviewTile {
                 handle: result.handle,
+                geometry_revision: result.geometry_revision,
                 built_revision: result.target_revision,
                 had_placeholders: result.had_placeholders,
                 last_used_tick: tick,
@@ -708,6 +792,7 @@ pub fn bake_overview_tile_blocking(job: TileBakeJob) -> TileBakeResult {
     let handle = Handle::from_rgba(OVERVIEW_TILE_PX, OVERVIEW_TILE_PX, canvas);
     TileBakeResult {
         key: job.key,
+        geometry_revision: job.geometry_revision,
         target_revision: job.target_revision,
         handle,
         had_placeholders,
@@ -955,5 +1040,107 @@ mod tests {
         assert_eq!(rebake_jobs.len(), 1);
         assert_eq!(rebake_jobs[0].key.tx, 0);
         assert_eq!(rebake_jobs[0].key.ty, 0);
+    }
+
+    #[test]
+    fn test_invalidate_all_layout_clears_all_zoom_levels_immediately() {
+        let items = make_grid_items(300, false);
+        let mut cache = OverviewTileCache::new();
+        let vis_min = Vec2::new(-500.0, -500.0);
+        let vis_max = Vec2::new(22_000.0, 4_000.0);
+
+        // Запекаем тайлы сразу на двух разных уровнях масштаба
+        for zoom in [0.04f32, 0.08f32] {
+            let jobs = cache.plan_bake_jobs(&items, vis_min, vis_max, zoom, false, 4);
+            assert!(!jobs.is_empty());
+            for job in jobs {
+                cache.apply_baked_tile(bake_overview_tile_blocking(job));
+            }
+        }
+        assert!(cache.cached_tile_count() >= 2);
+
+        // Смена раскладки (сортировка по цвету / добавление 2-го .pur) мгновенно очищает ВСЕ уровни зума
+        cache.invalidate_all_layout();
+        assert_eq!(cache.cached_tile_count(), 0);
+        assert_eq!(cache.in_flight_count(), 0);
+
+        let plan_far = cache.build_render_plan(vis_min, vis_max, 0.04);
+        assert!(plan_far.exact_tiles.is_empty());
+        assert!(plan_far.mip_fallbacks.is_empty());
+        assert!(plan_far.has_uncovered_regions);
+    }
+
+    #[test]
+    fn test_stale_inflight_tile_from_old_geometry_is_discarded() {
+        let items = make_grid_items(260, false);
+        let mut cache = OverviewTileCache::new();
+        let vis_min = Vec2::ZERO;
+        let vis_max = Vec2::new(22_000.0, 3_000.0);
+        let zoom = 0.04;
+
+        let jobs_before = cache.plan_bake_jobs(&items, vis_min, vis_max, zoom, false, 2);
+        assert!(!jobs_before.is_empty());
+        let stale_result = bake_overview_tile_blocking(jobs_before[0].clone());
+
+        // Пока фоновый тайл пёкся, пользователь выровнял доску по градиенту
+        cache.invalidate_all_layout();
+        // Запоздалый тайл от старой раскладки обязан быть отброшен!
+        cache.apply_baked_tile(stale_result);
+        assert_eq!(cache.cached_tile_count(), 0);
+    }
+
+    #[test]
+    fn test_dirty_emptied_tile_is_detected_and_removed_and_mip_never_overlaps_exact() {
+        let mut items = make_grid_items(260, false);
+        let mut cache = OverviewTileCache::new();
+        let vis_min = Vec2::ZERO;
+        let vis_max = Vec2::new(22_000.0, 3_000.0);
+        let zoom_far = 0.04;
+
+        // 1. Запекаем дальний уровень целиком
+        loop {
+            let jobs = cache.plan_bake_jobs(&items, vis_min, vis_max, zoom_far, false, 4);
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                cache.apply_baked_tile(bake_overview_tile_blocking(job));
+            }
+        }
+        assert!(cache.cached_tile_count() >= 2);
+
+        // 2. На более близком уровне (zoom_far * 2) запекаем 1 дочерний тайл и проверяем,
+        //    что родительский mip_fallback НЕ подкладывается под этот готовый exact_tile!
+        let near_jobs = cache.plan_bake_jobs(&items, vis_min, vis_max, zoom_far * 2.0, false, 1);
+        assert_eq!(near_jobs.len(), 1);
+        let baked_child_key = near_jobs[0].key;
+        cache.apply_baked_tile(bake_overview_tile_blocking(near_jobs[0].clone()));
+
+        let plan_near = cache.build_render_plan(vis_min, vis_max, zoom_far * 2.0);
+        assert!(plan_near.exact_tiles.iter().any(|t| t.key == baked_child_key));
+        let blocked_parent = baked_child_key.parent();
+        assert!(
+            plan_near.mip_fallbacks.iter().all(|m| m.key != blocked_parent),
+            "Parent mip_fallback must never draw underneath a ready transparent exact_tile"
+        );
+
+        // 3. Точечная инвалидация тайла, который опустел: `has_pending_visible_tiles` обязан его заметить и удалить!
+        let far_key = TileKey {
+            level: zoom_level_for_camera(zoom_far),
+            tx: 1,
+            ty: 0,
+        };
+        let (kmin, kmax) = far_key.world_bounds();
+        // Перемещаем все карточки из тайла (1, 0) в (0, 0) и имитируем грязный тайл
+        for it in &mut items {
+            if it.intersects_rect(kmin, kmax) {
+                it.position.x = 0.0;
+            }
+        }
+        cache.spatial_built_for_revision = u64::MAX;
+        cache.invalidate_world_rect(kmin, kmax, false);
+        assert!(cache.has_pending_visible_tiles(&items, vis_min, vis_max, zoom_far));
+        let _ = cache.plan_bake_jobs(&items, vis_min, vis_max, zoom_far, false, 4);
+        assert!(!cache.tiles.contains_key(&far_key));
     }
 }

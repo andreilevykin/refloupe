@@ -768,6 +768,7 @@ impl RefLoupeApp {
                 }
                 self.import_generation = self.import_generation.wrapping_add(1);
                 self.canvas_workspace.is_importing = false;
+                self.reclaim_unused_embedded_assets();
                 self.canvas_workspace.last_status =
                     Some("Загрузка отменена пользователем".to_string());
                 Task::none()
@@ -1127,6 +1128,7 @@ impl RefLoupeApp {
                             .canvas_workspace
                             .insert_clipboard_canvas_items(entries, center);
                         if added > 0 {
+                            self.invalidate_canvas_live_viewer_cache();
                             if self.viewer_feed == ViewerFeedKind::None {
                                 self.viewer_feed = ViewerFeedKind::CanvasLive;
                             }
@@ -1157,6 +1159,7 @@ impl RefLoupeApp {
                                 Some(center),
                                 false,
                             );
+                            self.invalidate_canvas_live_viewer_cache();
                             if self.viewer_feed == ViewerFeedKind::None {
                                 self.viewer_feed = ViewerFeedKind::CanvasLive;
                             }
@@ -1311,8 +1314,11 @@ impl RefLoupeApp {
                     None,
                     false,
                 );
-                if added > 0 && self.viewer_feed == ViewerFeedKind::None {
-                    self.viewer_feed = ViewerFeedKind::CanvasLive;
+                if added > 0 {
+                    self.invalidate_canvas_live_viewer_cache();
+                    if self.viewer_feed == ViewerFeedKind::None {
+                        self.viewer_feed = ViewerFeedKind::CanvasLive;
+                    }
                 }
 
                 let mut note = format!("Добавлено: {}", added);
@@ -1514,19 +1520,38 @@ impl RefLoupeApp {
             }
 
             Message::CanvasDeleteSelected => {
-                self.canvas_workspace.delete_selected();
-                self.reclaim_unused_embedded_assets();
-                self.maybe_refresh_drawer_metadata()
+                if self.canvas_workspace.delete_selected() > 0 {
+                    self.invalidate_canvas_live_viewer_cache();
+                    self.reclaim_unused_embedded_assets();
+                    let lod_task = self.schedule_canvas_lod_upgrades();
+                    let meta_task = self.maybe_refresh_drawer_metadata();
+                    return Task::batch([lod_task, meta_task]);
+                }
+                Task::none()
             }
 
             Message::CanvasUndo => {
-                self.canvas_workspace.undo();
-                self.schedule_canvas_lod_upgrades()
+                if self.canvas_workspace.undo() {
+                    self.bump_canvas_scene_generation();
+                    self.invalidate_canvas_live_viewer_cache();
+                    self.reclaim_unused_embedded_assets();
+                    let lod_task = self.schedule_canvas_lod_upgrades();
+                    let meta_task = self.maybe_refresh_drawer_metadata();
+                    return Task::batch([lod_task, meta_task]);
+                }
+                Task::none()
             }
 
             Message::CanvasRedo => {
-                self.canvas_workspace.redo();
-                self.schedule_canvas_lod_upgrades()
+                if self.canvas_workspace.redo() {
+                    self.bump_canvas_scene_generation();
+                    self.invalidate_canvas_live_viewer_cache();
+                    self.reclaim_unused_embedded_assets();
+                    let lod_task = self.schedule_canvas_lod_upgrades();
+                    let meta_task = self.maybe_refresh_drawer_metadata();
+                    return Task::batch([lod_task, meta_task]);
+                }
+                Task::none()
             }
 
             Message::CanvasSelectAll => {
@@ -1536,12 +1561,12 @@ impl RefLoupeApp {
 
             Message::CanvasBringToFront => {
                 self.canvas_workspace.bring_selected_to_front();
-                Task::none()
+                self.schedule_canvas_lod_upgrades()
             }
 
             Message::CanvasSendToBack => {
                 self.canvas_workspace.send_selected_to_back();
-                Task::none()
+                self.schedule_canvas_lod_upgrades()
             }
 
             Message::Dock(action) => match action {
@@ -1634,11 +1659,11 @@ impl RefLoupeApp {
                     }
                     ContextMenuAction::BringToFront => {
                         self.canvas_workspace.bring_selected_to_front();
-                        Task::none()
+                        self.schedule_canvas_lod_upgrades()
                     }
                     ContextMenuAction::SendToBack => {
                         self.canvas_workspace.send_selected_to_back();
-                        Task::none()
+                        self.schedule_canvas_lod_upgrades()
                     }
                     ContextMenuAction::OpenMetadataDrawer => {
                         self.drawer_open = true;
@@ -1648,9 +1673,14 @@ impl RefLoupeApp {
                         self.pick_extract_originals_dir(true)
                     }
                     ContextMenuAction::DeleteSelected => {
-                        self.canvas_workspace.delete_selected();
-                        self.reclaim_unused_embedded_assets();
-                        self.maybe_refresh_drawer_metadata()
+                        if self.canvas_workspace.delete_selected() > 0 {
+                            self.invalidate_canvas_live_viewer_cache();
+                            self.reclaim_unused_embedded_assets();
+                            let lod_task = self.schedule_canvas_lod_upgrades();
+                            let meta_task = self.maybe_refresh_drawer_metadata();
+                            return Task::batch([lod_task, meta_task]);
+                        }
+                        Task::none()
                     }
                     ContextMenuAction::EditAnnotationText(ann_id) => {
                         self.canvas_workspace.open_text_editor_for(ann_id);
@@ -1685,7 +1715,13 @@ impl RefLoupeApp {
                         self.schedule_canvas_lod_upgrades()
                     }
                     ContextMenuAction::DeduplicateExisting => {
-                        self.canvas_workspace.deduplicate_existing_items();
+                        if self.canvas_workspace.deduplicate_existing_items() > 0 {
+                            self.invalidate_canvas_live_viewer_cache();
+                            self.reclaim_unused_embedded_assets();
+                            let lod_task = self.schedule_canvas_lod_upgrades();
+                            let meta_task = self.maybe_refresh_drawer_metadata();
+                            return Task::batch([lod_task, meta_task]);
+                        }
                         Task::none()
                     }
                     ContextMenuAction::CycleDedupMode => {
@@ -2169,10 +2205,14 @@ impl RefLoupeApp {
                         self.slideshow.stop();
                         self.mode = WorkspaceMode::Canvas;
                         if append_to_canvas {
+                            self.bump_canvas_scene_generation();
+                            self.staging_viewer_to_canvas = false;
                             self.canvas_workspace.merge_loaded_project(scene);
+                            self.invalidate_canvas_live_viewer_cache();
                             if self.viewer_feed == ViewerFeedKind::None {
                                 self.viewer_feed = ViewerFeedKind::CanvasLive;
                             }
+                            self.reclaim_unused_embedded_assets();
                             let meta_task = self.maybe_refresh_drawer_metadata();
                             let lod_task = self.schedule_canvas_lod_upgrades();
                             return Task::batch([lod_task, meta_task]);
@@ -2208,6 +2248,7 @@ impl RefLoupeApp {
                     }
                     Err(err) => {
                         self.mode = WorkspaceMode::Canvas;
+                        self.reclaim_unused_embedded_assets();
                         self.canvas_workspace.last_status =
                             Some(format!("Ошибка открытия сцены: {}", err));
                         Task::none()
@@ -4320,6 +4361,28 @@ impl RefLoupeApp {
         self.active_media = Some(media);
         self.is_loading = false;
         self.loading_error = None;
+    }
+
+    /// Поднимает поколение сцены Холста: безопасно отсекает все запоздалые фоновые задачи
+    /// тайлов / `micro64` / `LOD` и снимает зависшие флаги загрузки с карточек.
+    fn bump_canvas_scene_generation(&mut self) {
+        self.canvas_scene_generation = self.canvas_scene_generation.wrapping_add(1);
+        self.lod_in_flight = 0;
+        self.micro64_batch_in_flight = false;
+        self.lod_debounce_deadline = None;
+        self.canvas_workspace.reset_inflight_lod_flags();
+    }
+
+    /// Сбрасывает кэш живой ленты Просмотрщика, когда состав карточек на Холсте изменился,
+    /// чтобы в RAM не удерживались ссылки на старые удалённые/перемещённые фото.
+    fn invalidate_canvas_live_viewer_cache(&mut self) {
+        if self.viewer_feed == ViewerFeedKind::CanvasLive {
+            self.viewer_sources.clear();
+            self.current_index = 0;
+            self.active_media = None;
+            self.anim_player = None;
+            self.preloader.clear();
+        }
     }
 
     /// Чистое переключение режимов экрана без автоматического размножения фото на холсте!

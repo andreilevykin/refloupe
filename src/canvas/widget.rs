@@ -1856,8 +1856,9 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                 .tile_cache
                 .build_render_plan(vis_min, vis_max, self.camera.zoom);
 
-            // Пока самые первые обзорные тайлы ещё пекутся (0..100 мс), под незакрытыми участками
-            // показываем мгновенные цветные/серые плашки (0 байт GPU-атласа).
+            // Пока свежие обзорные тайлы ещё пекутся (0..100 мс), под незакрытыми клетками
+            // показываем мгновенные цветные/серые плашки строго актуальных позиций (0 байт GPU-атласа),
+            // не рисуя их под уже готовыми прозрачными тайлами `exact_tiles`.
             if plan.has_uncovered_regions {
                 let min_flat_side = if visible_count > MAX_FLAT_TILES_PER_FRAME {
                     2.5
@@ -1869,7 +1870,9 @@ impl<'a, Message> canvas::Program<Message> for InfiniteCanvasWidget<'a, Message>
                     if flat_drawn >= MAX_FLAT_TILES_PER_FRAME {
                         break;
                     }
-                    if !item.intersects_rect(vis_min, vis_max) {
+                    if !item.intersects_rect(vis_min, vis_max)
+                        || !plan.contains_uncovered_point(item.center())
+                    {
                         continue;
                     }
                     let screen_rect = self.camera.world_rect_to_screen(item.position, item.size);

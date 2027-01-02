@@ -68,7 +68,7 @@ impl CanvasSnapshot {
 #[derive(Debug, Default, Clone)]
 pub struct HistoryStack {
     undo_stack: VecDeque<CanvasSnapshot>,
-    redo_stack: Vec<CanvasSnapshot>,
+    redo_stack: VecDeque<CanvasSnapshot>,
 }
 
 impl HistoryStack {
@@ -107,7 +107,11 @@ impl HistoryStack {
         current_dedup_registry: &Arc<DedupRegistry>,
     ) -> Option<CanvasSnapshot> {
         let prev = self.undo_stack.pop_back()?;
-        self.redo_stack.push(CanvasSnapshot::capture(
+        let cap = max_undo_steps_for_count(current_items.len());
+        while self.redo_stack.len() >= cap {
+            self.redo_stack.pop_front();
+        }
+        self.redo_stack.push_back(CanvasSnapshot::capture(
             current_items,
             current_selected,
             current_annotations,
@@ -125,7 +129,7 @@ impl HistoryStack {
         current_selected_annotations: &HashSet<AnnotationId>,
         current_dedup_registry: &Arc<DedupRegistry>,
     ) -> Option<CanvasSnapshot> {
-        let next = self.redo_stack.pop()?;
+        let next = self.redo_stack.pop_back()?;
         let cap = max_undo_steps_for_count(current_items.len());
         while self.undo_stack.len() >= cap {
             self.undo_stack.pop_front();
@@ -227,5 +231,43 @@ mod tests {
         assert_eq!(max_undo_steps_for_count(100), 40);
         assert_eq!(max_undo_steps_for_count(800), 20);
         assert_eq!(max_undo_steps_for_count(3000), 12);
+    }
+
+    #[test]
+    fn test_redo_stack_respects_adaptive_cap() {
+        let bmp = RgbaBitmap {
+            width: 8,
+            height: 8,
+            rgba: vec![180; 8 * 8 * 4],
+        };
+        let lod = Arc::new(build_lod_pyramid(&bmp));
+        let items = vec![CanvasItem::new(
+            1,
+            MediaSource::DiskFile(PathBuf::from("cap.png")),
+            Vec2::ZERO,
+            Vec2::new(64.0, 64.0),
+            (64, 64),
+            512,
+            1,
+            lod,
+        )];
+        let selected = HashSet::new();
+        let anns = Vec::new();
+        let sel_anns = HashSet::new();
+        let reg = Arc::new(DedupRegistry::new());
+        let mut history = HistoryStack::new();
+
+        // Кладём 45 снимков -> undo_stack ограничен 40; откатываем все 40 -> redo_stack также <= 40
+        for _ in 0..45 {
+            history.record_before_change(&items, &selected, &anns, &sel_anns, &reg);
+        }
+        assert_eq!(history.undo_stack.len(), MAX_UNDO_STEPS_SMALL);
+
+        let mut undone = 0usize;
+        while history.undo(&items, &selected, &anns, &sel_anns, &reg).is_some() {
+            undone += 1;
+        }
+        assert_eq!(undone, MAX_UNDO_STEPS_SMALL);
+        assert!(history.redo_stack.len() <= MAX_UNDO_STEPS_SMALL);
     }
 }
